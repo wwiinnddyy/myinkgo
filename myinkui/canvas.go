@@ -23,6 +23,11 @@ func Canvas(editor *ink.Editor, attrs ...style.Attr) ui.Element {
 func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr) ui.Element {
 	r := newRenderer(editor, options)
 	normalizer := newPointerInput(options.Clock)
+	if r.renderMode == RenderCombined {
+		// Combined mode has one retained paint element; its first frame must
+		// include the current document just like the separated path.
+		r.update(ink.Update{Dry: true, Wet: true, Viewport: true, Reset: true})
+	}
 	alive, space, releasing := true, false, false
 	report := options.OnError
 	if report == nil {
@@ -44,7 +49,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 		style.MinWidth(0), style.MinHeight(0),
 		style.Width(style.Fill), style.Height(style.Fill), style.Overflow(style.Clip),
 	).Style(attrs...)
-	var dry, wet, overlay ui.Element
+	var dry, wet, combined, overlay ui.Element
 	root.Children(func() {
 		layer := func() ui.Element {
 			return ui.Box().PassThrough(true).Style(
@@ -52,8 +57,16 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 				style.Width(style.Fill), style.Height(style.Fill),
 			)
 		}
-		dry = layer().Draw(r.dryPaint)
-		wet = layer().Draw(r.wetPaint)
+		if r.renderMode == RenderCombined {
+			combined = layer().Draw(func(p *ui.Painter, box ui.Rect) {
+				r.stats.CombinedRedraws++
+				r.dryPaint(p, box)
+				r.wetPaint(p, box)
+			})
+		} else {
+			dry = layer().Draw(r.dryPaint)
+			wet = layer().Draw(r.wetPaint)
+		}
 		overlay = layer().Draw(r.overlayPaint)
 	})
 	off := editor.Observe(func(update ink.Update) {
@@ -64,11 +77,17 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			normalizer.reset()
 		}
 		r.update(update)
-		if update.Dry || update.Viewport || update.Reset {
-			repaint(dry)
-		}
-		if update.Wet || update.Viewport || update.Reset {
-			repaint(wet)
+		if r.renderMode == RenderCombined {
+			if update.Dry || update.Wet || update.Viewport || update.Reset {
+				repaint(combined)
+			}
+		} else {
+			if update.Dry || update.Viewport || update.Reset {
+				repaint(dry)
+			}
+			if update.Wet || update.Viewport || update.Reset {
+				repaint(wet)
+			}
 		}
 		if update.Overlay || update.Viewport || update.Reset {
 			repaint(overlay)

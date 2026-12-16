@@ -9,6 +9,14 @@ const (
 	Highlighter
 )
 
+type TipKind uint8
+
+const (
+	RoundTip TipKind = iota
+	ChiselTip
+	MarkerTip
+)
+
 type Smoothing uint8
 
 const (
@@ -28,16 +36,22 @@ type Color struct{ R, G, B, A uint8 }
 
 // Brush is copied at the start of a stroke. Width is in document DIPs.
 type Brush struct {
-	Kind               BrushKind
-	Color              Color
-	Width              float64
-	MinFraction, Gamma float64
-	Smoothing          Smoothing
-	MissingPressure    MissingPressure
+	Kind                BrushKind
+	Color               Color
+	Width               float64
+	MinFraction, Gamma  float64
+	Smoothing           Smoothing
+	MissingPressure     MissingPressure
+	Tip                 TipKind
+	NibAngle, NibAspect float64
 }
 
 func DefaultPen() Brush {
-	return Brush{Pen, Color{24, 34, 52, 255}, 5, .12, .7, SmoothingNatural, SpeedPressure}
+	return Brush{
+		Kind: Pen, Tip: RoundTip, Color: Color{24, 34, 52, 255},
+		Width: 5, MinFraction: .12, Gamma: .7,
+		Smoothing: SmoothingNatural, MissingPressure: SpeedPressure, NibAspect: 1,
+	}
 }
 func DefaultHighlighter() Brush {
 	b := DefaultPen()
@@ -47,14 +61,45 @@ func DefaultHighlighter() Brush {
 	return b
 }
 func (b Brush) Validate() error {
-	if b.Kind > Highlighter || b.Smoothing > SmoothingNatural || b.MissingPressure > ConstantPressure || !finite(b.Width) || b.Width <= 0 || !finite(b.MinFraction) || b.MinFraction < 0 || b.MinFraction > 1 || !finite(b.Gamma) || b.Gamma <= 0 {
+	if b.Kind > Highlighter || b.Smoothing > SmoothingNatural || b.MissingPressure > ConstantPressure || b.Tip > MarkerTip ||
+		!finite(b.Width) || b.Width <= 0 || !finite(b.MinFraction) || b.MinFraction < 0 || b.MinFraction > 1 || !finite(b.Gamma) || b.Gamma <= 0 ||
+		!finite(b.NibAngle) || b.NibAngle < -180 || b.NibAngle > 180 || !finite(b.NibAspect) || b.NibAspect < 0 || b.NibAspect > 1 || b.NibAspect != 0 && b.NibAspect < .05 {
 		return ErrInvalid
 	}
 	return nil
 }
-func (b Brush) Radius(pressure float64) float64 {
-	if b.Kind == Highlighter {
-		return b.Width / 2
+
+// Radius returns the round-tip radius for pressure. Directional nibs are
+// calibrated by RadiusAt when the modeler knows the current stroke direction.
+func (b Brush) Radius(pressure float64) float64 { return b.RadiusAt(pressure, Vec{}) }
+
+// RadiusAt returns the pressure radius adjusted for a directional nib. NibAngle
+// is its long-axis angle, clockwise from +X, in document coordinates.
+func (b Brush) RadiusAt(pressure float64, direction Vec) float64 {
+	radius := b.Width / 2
+	if b.Kind != Highlighter && b.Tip != MarkerTip {
+		radius *= b.MinFraction + (1-b.MinFraction)*math.Pow(clamp(pressure, 0, 1), b.Gamma)
 	}
-	return b.Width / 2 * (b.MinFraction + (1-b.MinFraction)*math.Pow(clamp(pressure, 0, 1), b.Gamma))
+	if b.Tip != ChiselTip || direction.X == 0 && direction.Y == 0 {
+		return radius
+	}
+	aspect := b.NibAspect
+	if aspect == 0 {
+		aspect = 1
+	}
+	delta := math.Atan2(direction.Y, direction.X) - b.NibAngle*math.Pi/180
+	along := math.Cos(delta)
+	across := math.Sin(delta)
+	return radius * math.Hypot(aspect*along, across)
+}
+
+func (b Brush) hasNonDefaultNib() bool {
+	return b.Tip != RoundTip || b.NibAngle != 0 || b.NibAspect != 0 && b.NibAspect != 1
+}
+
+func (b Brush) normalized() Brush {
+	if b.NibAspect == 0 {
+		b.NibAspect = 1
+	}
+	return b
 }

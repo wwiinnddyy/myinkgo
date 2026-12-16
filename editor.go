@@ -19,6 +19,13 @@ const (
 	PanTool
 )
 
+type EraserBehavior uint8
+
+const (
+	FixedEraser EraserBehavior = iota
+	SpeedEraser
+)
+
 type Device uint8
 
 const (
@@ -45,10 +52,11 @@ type PointerInput struct {
 	Shift, Pan bool
 }
 type EditorOptions struct {
-	History       HistoryOptions
-	Model         ModelOptions
-	FingerDrawing bool
-	EraserRadius  float64
+	History        HistoryOptions
+	Model          ModelOptions
+	FingerDrawing  bool
+	EraserRadius   float64
+	EraserBehavior EraserBehavior
 }
 
 // Update distinguishes content/preview work from wet and overlay-only changes.
@@ -66,21 +74,25 @@ type EditorState struct {
 }
 
 type editorGesture struct {
-	kind         Tool
-	device       Device
-	button       int
-	start, last  Vec
-	screenStart  Vec
-	view         Viewport
-	tx           *Transaction
-	originals    map[StrokeID]*Stroke
-	replacements map[StrokeID][]*Stroke
-	owners       map[StrokeID]StrokeID
-	lasso        []Vec
-	toggle       bool
-	transform    int // 1 move, 2 scale, 3 rotate
-	pivot        Vec
-	radius       float64
+	kind          Tool
+	device        Device
+	button        int
+	start, last   Vec
+	screenStart   Vec
+	view          Viewport
+	tx            *Transaction
+	originals     map[StrokeID]*Stroke
+	replacements  map[StrokeID][]*Stroke
+	owners        map[StrokeID]StrokeID
+	lasso         []Vec
+	toggle        bool
+	transform     int // 1 move, 2 scale, 3 rotate
+	pivot         Vec
+	radius        float64
+	baseRadius    float64
+	behavior      EraserBehavior
+	lastInputTime float64
+	hasInputTime  bool
 }
 
 // Editor owns content, selection, navigation and the single active gesture.
@@ -108,6 +120,9 @@ func NewEditor(snapshot Snapshot, options EditorOptions) (*Editor, error) {
 		options.EraserRadius = 12
 	}
 	if !finite(options.EraserRadius) || options.EraserRadius <= 0 {
+		return nil, ErrInvalid
+	}
+	if options.EraserBehavior > SpeedEraser {
 		return nil, ErrInvalid
 	}
 	if _, err := NewStrokeBuilder(DefaultPen(), options.Model); err != nil {
@@ -151,10 +166,28 @@ func (e *Editor) Brush() Brush {
 	}
 	return e.pen
 }
-func (e *Editor) Viewport() Viewport            { return e.view }
-func (e *Editor) FingerDrawing() bool           { return e.options.FingerDrawing }
-func (e *Editor) EraserRadius() float64         { return e.radius }
-func (e *Editor) ActiveBuilder() *StrokeBuilder { return e.builder }
+
+// ModelOptions returns the settings captured by future stroke builders.
+func (e *Editor) ModelOptions() ModelOptions { return e.options.Model }
+
+// SetModelOptions validates settings for future strokes. An active builder keeps
+// its captured options; changing tuning never reshapes existing or wet ink.
+func (e *Editor) SetModelOptions(options ModelOptions) error {
+	if _, err := NewStrokeBuilder(DefaultPen(), options); err != nil {
+		return err
+	}
+	if e.options.Model != options {
+		e.options.Model = options
+		e.emit(Update{State: true})
+	}
+	return nil
+}
+
+func (e *Editor) Viewport() Viewport             { return e.view }
+func (e *Editor) FingerDrawing() bool            { return e.options.FingerDrawing }
+func (e *Editor) EraserRadius() float64          { return e.radius }
+func (e *Editor) EraserBehavior() EraserBehavior { return e.options.EraserBehavior }
+func (e *Editor) ActiveBuilder() *StrokeBuilder  { return e.builder }
 func (e *Editor) ActiveBrush() Brush {
 	if e.builder != nil {
 		return e.builder.brush
@@ -185,6 +218,7 @@ func (e *Editor) SetBrush(b Brush) error {
 	if b.Kind == Highlighter {
 		old = e.highlighter
 	}
+	b = b.normalized()
 	if old == b {
 		return nil
 	}
@@ -212,6 +246,21 @@ func (e *Editor) SetEraserRadius(r float64) error {
 		e.radius = r
 		e.emit(Update{Overlay: true, State: true})
 	}
+	return nil
+}
+
+// SetEraserBehavior chooses a fixed-radius or speed-responsive eraser for
+// future gestures. Existing content and history are unaffected.
+func (e *Editor) SetEraserBehavior(mode EraserBehavior) error {
+	if mode > SpeedEraser {
+		return ErrInvalid
+	}
+	if mode == e.options.EraserBehavior {
+		return nil
+	}
+	e.Cancel()
+	e.options.EraserBehavior = mode
+	e.emit(Update{Overlay: true, State: true})
 	return nil
 }
 func (e *Editor) SelectionIDs() []StrokeID {
@@ -458,6 +507,7 @@ func (e *Editor) Pointer(in PointerInput) error {
 			return err
 		}
 	} else if g.kind == WholeEraserTool || g.kind == PartialEraserTool {
+		e.updateEraserRadius(g, p, in.Sample.Time)
 		if err := e.eraseTo(p); err != nil {
 			return err
 		}
@@ -527,7 +577,7 @@ func (e *Editor) press(in PointerInput) error {
 	if in.Button != 0 && in.Button != 2 {
 		return nil
 	}
-	g := &editorGesture{kind: e.tool, device: in.Device, button: in.Button, start: e.view.ScreenToWorld(in.Sample.Position), last: e.view.ScreenToWorld(in.Sample.Position), screenStart: in.Sample.Position, view: e.view, toggle: in.Shift, radius: e.radius / e.view.Scale}
+	g := &editorGesture{kind: e.tool, device: in.Device, button: in.Button, start: e.view.ScreenToWorld(in.Sample.Position), last: e.view.ScreenToWorld(in.Sample.Position), screenStart: in.Sample.Position, view: e.view, toggle: in.Shift, radius: e.radius / e.view.Scale, baseRadius: e.radius / e.view.Scale, behavior: e.options.EraserBehavior, lastInputTime: in.Sample.Time, hasInputTime: true}
 	if !g.start.Valid() {
 		return ErrInvalid
 	}
@@ -608,6 +658,26 @@ func (e *Editor) press(in PointerInput) error {
 	e.emit(Update{Overlay: true, State: true})
 	return nil
 }
+func (e *Editor) updateEraserRadius(g *editorGesture, p Vec, timeMS float64) {
+	if g.behavior != SpeedEraser || !g.hasInputTime || timeMS <= g.lastInputTime {
+		if g.behavior == FixedEraser {
+			g.radius = g.baseRadius
+		}
+		if timeMS >= g.lastInputTime {
+			g.lastInputTime = timeMS
+		}
+		return
+	}
+	dt := timeMS - g.lastInputTime
+	distance := p.Sub(g.last).Length()
+	speed := distance * 1000 / dt
+	ratio := clamp(speed/1200, 0, 1)
+	// The speed tool stays precise at a slow stroke and grows to 2.5x at a
+	// fast sweep, matching the useful Fixed/Speed choice without hidden timers.
+	g.radius = g.baseRadius * (.5 + 2*ratio)
+	g.lastInputTime = timeMS
+}
+
 func (e *Editor) eraseTo(p Vec) error {
 	g := e.gesture
 	mode := ErasePartial

@@ -220,6 +220,63 @@ func TestEditorNavigationFingerAndFailedOpen(t *testing.T) {
 		t.Fatal("load did not reset transient state")
 	}
 }
+func TestEditorChiselNibAndMarkerProduceDistinctWidths(t *testing.T) {
+	pen := DefaultPen()
+	pen.Tip, pen.NibAspect, pen.NibAngle = ChiselTip, .1, 0
+	horizontal := pen.RadiusAt(1, Vec{X: 10})
+	vertical := pen.RadiusAt(1, Vec{Y: 10})
+	if vertical <= horizontal*4 {
+		t.Fatalf("chisel radii did not vary with direction: horizontal=%g vertical=%g", horizontal, vertical)
+	}
+	marker := DefaultPen()
+	marker.Tip = MarkerTip
+	if marker.Radius(0) != marker.Radius(1) {
+		t.Fatal("marker width changed with pressure")
+	}
+}
+
+func TestEditorSpeedEraserTracksContactSpeedAndPreservesUndo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dx   float64
+		want float64
+	}{{"slow", 1, 8}, {"fast", 100, 30}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEditor(t)
+			drawTestLine(t, e, Vec{0, 0}, Vec{200, 0})
+			if err := e.SetEraserRadius(12); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.SetEraserBehavior(SpeedEraser); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.SetTool(PartialEraserTool); err != nil {
+				t.Fatal(err)
+			}
+			input := func(kind InputKind, x, y, ms float64) {
+				err := e.Pointer(PointerInput{Kind: kind, Device: Stylus, Sample: Sample{Position: Vec{x, y}, Time: ms}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			input(Press, 30, 0, 100)
+			g := e.gesture
+			input(Move, 30+tc.dx, 0, 110)
+			if math.Abs(g.radius-tc.want) > 1e-9 {
+				t.Fatalf("radius=%g want %g", g.radius, tc.want)
+			}
+			input(Release, 30+tc.dx, 0, 111)
+			if !e.Document().CanUndo() || e.Document().Len() == 0 {
+				t.Fatal("speed eraser failed to record reversible fragments")
+			}
+			e.Undo()
+			if e.Document().Len() != 1 {
+				t.Fatal("undo after speed erasing did not restore original stroke")
+			}
+		})
+	}
+}
+
 func TestViewportRoundTripAnchorAndLimits(t *testing.T) {
 	v := Viewport{Vec{-321, 47}, 2.3}
 	p := Vec{-41, 123}
@@ -242,5 +299,62 @@ func TestViewportRoundTripAnchorAndLimits(t *testing.T) {
 	fit, err := FitViewport(Rectangle(Vec{-100, -50}, Vec{100, 50}), Vec{400, 300}, 20, .1, 8)
 	if err != nil || fit.WorldToScreen(Vec{}) != (Vec{200, 150}) {
 		t.Fatal("fit", fit, err)
+	}
+}
+
+func TestEditorModelOptionsApplyToFutureStrokes(t *testing.T) {
+	e := newTestEditor(t)
+	drawTestLine(t, e, Vec{0, 0}, Vec{20, 0})
+	e.MarkSaved()
+	before := editorBytes(t, e)
+	options := e.ModelOptions()
+	options.WobbleSlowMS, options.SampleRate = 22, 120
+	if err := e.SetModelOptions(options); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, editorBytes(t, e)) || e.Document().Dirty() || !e.Document().CanUndo() {
+		t.Fatal("model tuning changed content, savepoint or history")
+	}
+
+	pointer(t, e, Press, 30, 0, 10)
+	updated := options
+	updated.RetainRaw = true
+	if err := e.SetModelOptions(updated); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Active() {
+		t.Fatal("model tuning cancelled the in-progress stroke")
+	}
+	pointer(t, e, Release, 50, 0, 20)
+	if e.Snapshot().StrokeAt(1).RawCount() != 0 {
+		t.Fatal("new options retroactively enabled raw retention on wet ink")
+	}
+	drawTestLine(t, e, Vec{60, 0}, Vec{80, 0})
+	if e.Snapshot().StrokeAt(2).RawCount() == 0 {
+		t.Fatal("future stroke did not use raw-retention option")
+	}
+
+	pointer(t, e, Press, 90, 0, 10)
+	invalid := updated
+	invalid.SpringSlowMS = math.NaN()
+	if err := e.SetModelOptions(invalid); err == nil {
+		t.Fatal("accepted non-finite model option")
+	}
+	if got := e.ModelOptions(); got != updated {
+		t.Fatalf("invalid update partially changed options: %+v", got)
+	}
+	pointer(t, e, Release, 110, 0, 20)
+	if e.Snapshot().StrokeAt(3).RawCount() == 0 {
+		t.Fatal("invalid tuning corrupted the active stroke")
+	}
+	if _, err := e.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	before = editorBytes(t, e)
+	if err := e.SetModelOptions(ModelOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Document().CanRedo() || !bytes.Equal(before, editorBytes(t, e)) {
+		t.Fatal("tuning cleared redo or changed content")
 	}
 }

@@ -35,6 +35,7 @@ type ModelStats struct {
 
 type modelState struct {
 	position, velocity, wobble Vec
+	direction                  Vec
 	missingFraction            float64
 }
 
@@ -81,6 +82,7 @@ func NewStrokeBuilder(brush Brush, options ModelOptions) (*StrokeBuilder, error)
 			return nil, ErrInvalid
 		}
 	}
+	brush = brush.normalized()
 	interval := 1000 / options.SampleRate
 	if !finite(interval) || interval <= 0 {
 		return nil, ErrInvalid
@@ -157,7 +159,7 @@ func (b *StrokeBuilder) Add(s Sample) error {
 		s.Time = 0
 		b.state = modelState{position: s.Position, wobble: s.Position, missingFraction: 1}
 		b.recent[0], b.head, b.count, b.base, b.cursor = s, 0, 1, 0, modelCursor{}
-		b.points = append(b.points, Point{s, b.radius(s, 1)})
+		b.points = append(b.points, Point{s, b.radius(s, 1, Vec{})})
 		if b.options.RetainRaw {
 			b.raw = append(b.raw, s)
 		}
@@ -213,6 +215,7 @@ func (b *StrokeBuilder) Add(s Sample) error {
 	springTau := lerp(b.options.SpringSlowMS, b.options.SpringFastMS, adapt)
 	missingTarget := 1 - .6*clamp(speed/1000, 0, 1)
 	for i := range steps {
+		previousOutput := state.position
 		t0, t1 := float64(i)/float64(steps), float64(i+1)/float64(steps)
 		h := dt / float64(steps)
 		if b.brush.Smoothing == SmoothingOff || dt == 0 {
@@ -234,7 +237,11 @@ func (b *StrokeBuilder) Add(s Sample) error {
 		}
 		attributes.Position = state.position
 		attributes.Time = previous.Time*(1-t1) + next.Time*t1
-		output[i] = Point{attributes, b.radius(attributes, state.missingFraction)}
+		direction := state.position.Sub(previousOutput)
+		if direction.X != 0 || direction.Y != 0 {
+			state.direction = direction
+		}
+		output[i] = Point{attributes, b.radius(attributes, state.missingFraction, state.direction)}
 		if output[i].Validate() != nil || !state.velocity.Valid() || !state.wobble.Valid() {
 			b.recent[slot], b.head, b.count, b.base = old, head, count, base
 			return ErrInvalid
@@ -293,17 +300,19 @@ func springLinear(x, velocity, a, z Vec, dt, tau float64) (Vec, Vec) {
 	return next, v
 }
 
-func (b *StrokeBuilder) radius(s Sample, missing float64) float64 {
-	if b.brush.Kind == Highlighter {
-		return b.brush.Width / 2
-	}
+func (b *StrokeBuilder) radius(s Sample, missing float64, direction Vec) float64 {
 	if s.PressureKnown {
-		return b.brush.Radius(s.Pressure)
+		return b.brush.RadiusAt(s.Pressure, direction)
 	}
-	if b.brush.MissingPressure == ConstantPressure {
-		return b.brush.Width / 2
+	radius := b.brush.Width / 2
+	if b.brush.Kind != Highlighter && b.brush.Tip != MarkerTip && b.brush.MissingPressure != ConstantPressure {
+		radius *= missing
 	}
-	return b.brush.Width / 2 * missing
+	if b.brush.Tip == ChiselTip && (direction.X != 0 || direction.Y != 0) {
+		delta := math.Atan2(direction.Y, direction.X) - b.brush.NibAngle*math.Pi/180
+		radius *= math.Hypot(b.brush.NibAspect*math.Cos(delta), math.Sin(delta))
+	}
+	return radius
 }
 
 func (b *StrokeBuilder) anchor(sequence uint64) Sample {
@@ -408,6 +417,7 @@ func (b *StrokeBuilder) catchUp(output []Point) int {
 		}
 	}
 	alpha := -math.Expm1(-b.interval / b.options.WobbleSlowMS)
+	previousPosition := start
 	for i := range output {
 		w := wobble + (1-wobble)*alpha
 		x := progress + (wobble-progress)*f + velocity*e + (w-wobble)*k
@@ -426,7 +436,12 @@ func (b *StrokeBuilder) catchUp(output []Point) int {
 			attributes = last
 		}
 		attributes.Position, attributes.Time = position, last.Time
-		output[i] = Point{attributes, b.radius(attributes, state.missingFraction)}
+		direction := position.Sub(previousPosition)
+		if direction.X == 0 && direction.Y == 0 {
+			direction = state.direction
+		}
+		output[i] = Point{attributes, b.radius(attributes, state.missingFraction, direction)}
+		previousPosition = position
 		if final {
 			return i + 1
 		}

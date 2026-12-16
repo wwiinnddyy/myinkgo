@@ -70,6 +70,42 @@ func drawCross(tt *ui.Tester, release bool) {
 		tt.ReleaseButton(ui.Point{X: 160, Y: 40}, 0)
 	}
 }
+func TestCombinedRenderMatchesSeparatedDryInk(t *testing.T) {
+	brush := renderBrush()
+	stroke, err := ink.NewStroke(1, 1, brush, []ink.Point{
+		{Sample: ink.Sample{Position: ink.Vec{X: 30, Y: 45}, Time: 0, Pressure: .8, PressureKnown: true}, Radius: 10},
+		{Sample: ink.Sample{Position: ink.Vec{X: 180, Y: 140}, Time: 10, Pressure: .8, PressureKnown: true}, Radius: 10},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := ink.NewSnapshot([]*ink.Stroke{stroke})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var separated, combined []byte
+	for _, mode := range []RenderMode{RenderWetDrySeparated, RenderCombined} {
+		e, err := ink.NewEditor(snapshot, ink.EditorOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stats Stats
+		tt := renderTester(t, e, &stats, Options{RenderMode: mode}, 220, 210)
+		image := tt.Image()
+		if mode == RenderWetDrySeparated {
+			separated = append([]byte(nil), image.Pix...)
+		} else {
+			combined = append([]byte(nil), image.Pix...)
+			if stats.CombinedRedraws == 0 {
+				t.Fatal("combined mode did not execute its retained draw layer")
+			}
+		}
+	}
+	if !bytes.Equal(separated, combined) {
+		t.Fatal("combined and separated render modes produced different dry pixels")
+	}
+}
+
 func TestHighlighterUnionAndSingleFrameHandoff(t *testing.T) {
 	e := renderEditor(t)
 	b := renderBrush()

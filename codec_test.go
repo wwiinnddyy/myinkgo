@@ -130,6 +130,30 @@ func TestCodecDeterministicAuthoritativeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCodecPersistsDistinctNibMetadata(t *testing.T) {
+	brush := DefaultPen()
+	brush.Tip, brush.NibAngle, brush.NibAspect = ChiselTip, 37.5, .1
+	stroke := codecTestStroke(t, 1, 1, brush, []Point{codecTestPoint(0, 0, 0, .5, 2)}, nil)
+	encoded := codecTestEncode(t, stroke)
+	decoded, err := Decode(bytes.NewReader(encoded), DecodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brush = brush.normalized()
+	if got := decoded.StrokeAt(0).Brush(); got != brush {
+		t.Fatalf("brush roundtrip: got %+v, want %+v", got, brush)
+	}
+	if again := codecTestEncode(t, decoded.StrokeAt(0)); !bytes.Equal(encoded, again) {
+		t.Fatal("nib extension encoding changed after decode")
+	}
+	for cut := range len(encoded) {
+		snapshot, err := Decode(bytes.NewReader(encoded[:cut]), DecodeOptions{})
+		if err == nil || snapshot.Len() != 0 {
+			t.Fatalf("accepted nib truncation %d/%d", cut, len(encoded))
+		}
+	}
+}
+
 func TestCodecEmptyAndEveryTruncation(t *testing.T) {
 	var empty bytes.Buffer
 	if err := Encode(&empty, Snapshot{}); err != nil {

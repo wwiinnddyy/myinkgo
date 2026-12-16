@@ -7,19 +7,22 @@ required.
 
 ## Packages
 
-- `myinkgo`: immutable strokes, streaming smoothing/pressure, shared geometry,
-  indexed documents, transactional erase/transforms, selection, history,
+- `myinkgo`: immutable strokes, streaming smoothing/pressure, shared geometry, indexed documents, transactional erase/transforms, selection, history,
   viewport math, and a bounded deterministic binary codec.
 - `myinkui`: one retained MyGo ink control with separate dry, wet, and selection
-  painting elements. All view operations stay on MyGo's UI thread.
+  painting elements by default. An optional combined draw layer makes work-count
+  comparisons possible. All view operations stay on MyGo's UI thread.
 - `examples/ink`: an editable native consumer with every tool and file storage.
+- `examples/inklab`: a standalone TinadecUI-styled playground for brush/nib
+  presets, fixed or speed-responsive erasers, smoothing, caches, and rendering.
 
 The pinned MyGo revision requires Go 1.27.3. From this directory:
 
 ```sh
 go run ./examples/ink
-go test . ./myinkui ./examples/ink
-go vet . ./myinkui ./examples/ink
+go run ./examples/inklab
+go test . ./myinkui ./examples/ink ./examples/inklab
+go vet . ./myinkui ./examples/ink ./examples/inklab
 ```
 
 ## Mount a control
@@ -34,10 +37,25 @@ myinkui.Canvas(editor)
 ```
 
 `CanvasWithOptions` accepts an injected monotonic arrival clock, an error handler,
-cache targets, and optional work counters. Native sample timestamps are retained
+cache targets, optional work counters, and `RenderMode`. The default
+`RenderWetDrySeparated` retains independent wet, dry, and selection layers.
+`RenderCombined` paints wet and dry ink in one MyGo draw element; it remains the
+same MyGo canvas/painter path, not the historical full-frame GPU presentation
+path or an alternate renderer. Native sample timestamps are retained
 when available; one clock basis is fixed for each gesture. Mouse pressure fallback
 is not advertised as a pressure sensor. `Editor.Observe` provides cancellable
 state/content updates for a toolbar; a mounted control unsubscribes on cleanup.
+
+`Editor.ModelOptions` and `SetModelOptions` expose validated streaming-model tuning
+for interactive playgrounds. Updates affect future strokes only: an active
+builder retains its captured options, and existing content, selection, viewport,
+and undo/redo history are not replaced. The editor derives `WorldUnitsPerDIP`
+from the viewport when a gesture starts.
+
+In both runnable examples, finger drawing is enabled initially so a touchscreen
+drag writes ink. Select the pan tool (or disable the finger-drawing toggle) to
+drag the canvas instead. The library's `EditorOptions` default remains
+navigation-first for apps that do not opt into finger drawing.
 
 ## Ownership and coordinates
 

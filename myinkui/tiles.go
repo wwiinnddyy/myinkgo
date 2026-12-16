@@ -66,6 +66,7 @@ type wetTile struct {
 type renderer struct {
 	editor               *ink.Editor
 	stats                *Stats
+	renderMode           RenderMode
 	dryTarget, wetTarget int64
 	dry                  map[tileKey]*dryTile
 	dryGeometry          map[uint64]*dryGeometry
@@ -97,7 +98,11 @@ func newRenderer(editor *ink.Editor, options Options) *renderer {
 	if wet <= 0 {
 		wet = defaultWetBytes
 	}
-	return &renderer{editor: editor, stats: stats, dryTarget: dry, wetTarget: wet,
+	mode := options.RenderMode
+	if mode > RenderCombined {
+		mode = RenderWetDrySeparated
+	}
+	return &renderer{editor: editor, stats: stats, renderMode: mode, dryTarget: dry, wetTarget: wet,
 		dry: make(map[tileKey]*dryTile), dryGeometry: make(map[uint64]*dryGeometry), wet: make(map[ink.Cell]*wetTile), density: 1,
 		predictionCells: make(map[ink.Cell]struct{})}
 }

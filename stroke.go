@@ -25,6 +25,7 @@ type Stroke struct {
 }
 
 func NewStroke(id StrokeID, group PaintGroupID, brush Brush, points []Point, raw []Sample) (*Stroke, error) {
+	brush = brush.normalized()
 	if err := validateStroke(id, group, brush, points, raw); err != nil {
 		return nil, err
 	}
@@ -54,6 +55,7 @@ func validateStroke(id StrokeID, group PaintGroupID, b Brush, pts []Point, raw [
 	return nil
 }
 func ownedStroke(id StrokeID, g PaintGroupID, b Brush, pts []Point, raw []Sample) *Stroke {
+	b = b.normalized()
 	s := &Stroke{id: id, group: g, brush: b, points: pts, raw: raw, revision: geometrySerial.Add(1), bounds: EmptyRect()}
 	for _, p := range pts {
 		s.bounds = s.bounds.Union(Rectangle(p.Position, p.Position).Expand(p.Radius))

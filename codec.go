@@ -29,6 +29,7 @@ const (
 	codecPointBytes       = uint64(72)
 	codecExtensionBytes   = uint64(12)
 	codecRawExtension     = uint16(1)
+	codecNibExtension     = uint16(2)
 	codecMandatory        = uint16(1)
 	codecDefaultBytes     = uint64(64 << 20)
 	codecDefaultStrokes   = uint64(100_000)
@@ -52,8 +53,9 @@ const (
 //     simulation, are the rendering authority.
 //   An extension is tag u16, flags u16, payloadBytes u64, payload[payloadBytes].
 //     Flag bit 0 means mandatory; all other flag bits are reserved. Tag 1 is
-//     optional raw provenance: count u64, then count samples. It occurs at
-//     most once. Tag 0 is reserved. Unknown optional tags are skipped;
+//     optional raw provenance: count u64, then count samples. Tag 2 is the
+//     optional nib metadata extension: tip u8, angle f64, aspect f64. Both
+//     occur at most once. Tag 0 is reserved. Unknown optional tags are skipped;
 //     unknown mandatory tags are rejected. Future minor versions may add
 //     optional extensions but cannot change the understood fixed layout.
 //
@@ -142,6 +144,21 @@ func Encode(w io.Writer, snapshot Snapshot) error {
 				return err
 			}
 		}
+		if s.brush.hasNonDefaultNib() {
+			var extension [12]byte
+			binary.LittleEndian.PutUint16(extension[:2], codecNibExtension)
+			binary.LittleEndian.PutUint64(extension[4:12], 17)
+			if _, err := out.Write(extension[:]); err != nil {
+				return err
+			}
+			var nib [17]byte
+			nib[0] = byte(s.brush.Tip)
+			codecPutFloat(nib[1:9], s.brush.NibAngle)
+			codecPutFloat(nib[9:17], s.brush.NibAspect)
+			if _, err := out.Write(nib[:]); err != nil {
+				return err
+			}
+		}
 		if len(s.raw) != 0 {
 			var extension [20]byte
 			binary.LittleEndian.PutUint16(extension[:2], codecRawExtension)
@@ -163,6 +180,9 @@ func Encode(w io.Writer, snapshot Snapshot) error {
 
 func codecRecordSize(s *Stroke) uint64 {
 	n := codecRecordBaseBytes + uint64(len(s.points))*codecPointBytes
+	if s.brush.hasNonDefaultNib() {
+		n += codecExtensionBytes + 17
+	}
 	if len(s.raw) != 0 {
 		n += codecExtensionBytes + 8 + uint64(len(s.raw))*codecSampleBytes
 	}
@@ -318,6 +338,7 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 	id, group := StrokeID(binary.LittleEndian.Uint64(fixed[0:8])), PaintGroupID(binary.LittleEndian.Uint64(fixed[8:16]))
 	brush := Brush{
 		Kind: BrushKind(fixed[16]), Smoothing: Smoothing(fixed[17]), MissingPressure: MissingPressure(fixed[18]),
+		Tip: RoundTip, NibAspect: 1,
 		Color: Color{fixed[20], fixed[21], fixed[22], fixed[23]},
 		Width: codecFloat(fixed[24:32]), MinFraction: codecFloat(fixed[32:40]), Gamma: codecFloat(fixed[40:48]),
 	}
@@ -346,6 +367,7 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 	}
 	var raw []Sample
 	rawSeen := false
+	nibSeen := false
 	for in.left != 0 {
 		var extension [12]byte
 		if err := in.read(extension[:]); err != nil {
@@ -356,6 +378,23 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 		size := binary.LittleEndian.Uint64(extension[4:12])
 		if tag == 0 || flags & ^codecMandatory != 0 || size > in.left {
 			return nil, codecInvalid("invalid extension header")
+		}
+		if tag == codecNibExtension {
+			if nibSeen || size != 17 {
+				return nil, codecInvalid("duplicate or malformed nib extension")
+			}
+			nibSeen = true
+			var nib [17]byte
+			if err := in.read(nib[:]); err != nil {
+				return nil, err
+			}
+			brush.Tip = TipKind(nib[0])
+			brush.NibAngle = codecFloat(nib[1:9])
+			brush.NibAspect = codecFloat(nib[9:17])
+			if err := brush.Validate(); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if tag != codecRawExtension {
 			if flags&codecMandatory != 0 {

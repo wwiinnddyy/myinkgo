@@ -28,7 +28,7 @@ type inkApp struct {
 var toolNames = [...]string{"Pen", "Highlighter", "Whole eraser", "Partial eraser", "Rectangle", "Lasso", "Pan"}
 
 func newInkApp() (*inkApp, error) {
-	editor, err := ink.NewEditor(ink.Snapshot{}, ink.EditorOptions{})
+	editor, err := ink.NewEditor(ink.Snapshot{}, ink.EditorOptions{FingerDrawing: true})
 	if err != nil {
 		return nil, err
 	}

@@ -87,9 +87,8 @@ func TestInkToolbarCanvasAndNavigation(t *testing.T) {
 	if a.editor.EraserRadius() != 64 {
 		t.Fatalf("eraser radius = %v", a.editor.EraserRadius())
 	}
-	click(t, tester, "Finger drawing")
 	if !a.editor.FingerDrawing() {
-		t.Error("finger drawing did not enable")
+		t.Fatal("touchscreen writing must be enabled by default in the example")
 	}
 
 	click(t, tester, "Highlighter")
@@ -122,6 +121,41 @@ func TestInkToolbarCanvasAndNavigation(t *testing.T) {
 	click(t, tester, "Fit ink")
 	if a.editor.Viewport().Scale <= 0 {
 		t.Error("fit produced an invalid viewport")
+	}
+}
+
+func TestInkFingerDrawingIsDefaultAndCanPanWhenDisabled(t *testing.T) {
+	a, tester := newInkTester(t)
+	if !a.editor.FingerDrawing() {
+		t.Fatal("finger drawing is disabled by default")
+	}
+	canvas, ok := tester.Find("Ink canvas")
+	if !ok {
+		t.Fatal("canvas is not accessible")
+	}
+	from := ui.Point{X: canvas.X + 80, Y: canvas.Y + 80}
+	to := ui.Point{X: canvas.X + 220, Y: canvas.Y + 125}
+	tester.UsePointer(ui.PointerTouch, .5)
+	tester.Drag(from, to)
+	tester.UsePointer(ui.PointerMouse, 0)
+	if a.editor.Document().Len() != 1 {
+		t.Fatalf("touch drag wrote %d strokes, want 1", a.editor.Document().Len())
+	}
+
+	click(t, tester, "Finger drawing")
+	if a.editor.FingerDrawing() {
+		t.Fatal("finger drawing toggle did not switch to navigation")
+	}
+	viewport := a.editor.Viewport()
+	canvas, ok = tester.Find("Ink canvas")
+	if !ok {
+		t.Fatal("canvas disappeared after changing finger behavior")
+	}
+	tester.UsePointer(ui.PointerTouch, .5)
+	tester.Drag(ui.Point{X: canvas.X + 240, Y: canvas.Y + 100}, ui.Point{X: canvas.X + 270, Y: canvas.Y + 140})
+	tester.UsePointer(ui.PointerMouse, 0)
+	if a.editor.Document().Len() != 1 || a.editor.Viewport() == viewport {
+		t.Fatal("disabled finger drawing should pan without adding a stroke")
 	}
 }
 
