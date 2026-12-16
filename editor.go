@@ -1,0 +1,726 @@
+package myinkgo
+
+import (
+	"io"
+	"iter"
+	"math"
+	"slices"
+)
+
+type Tool uint8
+
+const (
+	PenTool Tool = iota
+	HighlighterTool
+	WholeEraserTool
+	PartialEraserTool
+	RectangleTool
+	LassoTool
+	PanTool
+)
+
+type Device uint8
+
+const (
+	Mouse Device = iota
+	Stylus
+	Finger
+)
+
+type InputKind uint8
+
+const (
+	Press InputKind = iota
+	Move
+	Release
+	Cancel
+)
+
+// PointerInput uses element-local DIPs. Time retains one source-clock basis.
+type PointerInput struct {
+	Kind       InputKind
+	Sample     Sample
+	Device     Device
+	Button     int
+	Shift, Pan bool
+}
+type EditorOptions struct {
+	History       HistoryOptions
+	Model         ModelOptions
+	FingerDrawing bool
+	EraserRadius  float64
+}
+
+// Update distinguishes content/preview work from wet and overlay-only changes.
+// Change carries immutable before/after ink for sparse cache invalidation.
+type Update struct {
+	Change                                    Change
+	Dry, Wet, Overlay, Viewport, State, Reset bool
+}
+type EditorState struct {
+	Tool                            Tool
+	Brush                           Brush
+	Viewport                        Viewport
+	SelectionCount                  int
+	CanUndo, CanRedo, Dirty, Active bool
+}
+
+type editorGesture struct {
+	kind         Tool
+	device       Device
+	button       int
+	start, last  Vec
+	screenStart  Vec
+	view         Viewport
+	tx           *Transaction
+	originals    map[StrokeID]*Stroke
+	replacements map[StrokeID][]*Stroke
+	owners       map[StrokeID]StrokeID
+	lasso        []Vec
+	toggle       bool
+	transform    int // 1 move, 2 scale, 3 rotate
+	pivot        Vec
+	radius       float64
+}
+
+// Editor owns content, selection, navigation and the single active gesture.
+// Applications serialize programmatic commands through this object while a view
+// is mounted. Document itself also rejects mutations during an edit transaction.
+type Editor struct {
+	doc              *Document
+	docOff           func()
+	tool             Tool
+	pen, highlighter Brush
+	view             Viewport
+	options          EditorOptions
+	radius           float64
+	selection        map[StrokeID]bool
+	builder          *StrokeBuilder
+	gesture          *editorGesture
+	cursor           Vec
+	cursorValid      bool
+	observers        map[uint64]func(Update)
+	observerID       uint64
+}
+
+func NewEditor(snapshot Snapshot, options EditorOptions) (*Editor, error) {
+	if options.EraserRadius == 0 {
+		options.EraserRadius = 12
+	}
+	if !finite(options.EraserRadius) || options.EraserRadius <= 0 {
+		return nil, ErrInvalid
+	}
+	if _, err := NewStrokeBuilder(DefaultPen(), options.Model); err != nil {
+		return nil, err
+	}
+	d, err := NewDocument(snapshot, options.History)
+	if err != nil {
+		return nil, err
+	}
+	e := &Editor{doc: d, pen: DefaultPen(), highlighter: DefaultHighlighter(), view: DefaultViewport(), options: options, radius: options.EraserRadius, selection: make(map[StrokeID]bool), observers: make(map[uint64]func(Update))}
+	e.bindDocument()
+	return e, nil
+}
+func (e *Editor) bindDocument() {
+	e.docOff = e.doc.Observe(func(c Change) {
+		for id := range e.selection {
+			if _, ok := e.doc.Stroke(id); !ok {
+				delete(e.selection, id)
+			}
+		}
+		e.emit(Update{Change: c, Dry: true, Wet: true, Overlay: true, State: true})
+	})
+}
+func (e *Editor) emit(u Update) {
+	for _, fn := range e.observers {
+		fn(u)
+	}
+}
+func (e *Editor) Observe(fn func(Update)) func() {
+	e.observerID++
+	id := e.observerID
+	e.observers[id] = fn
+	return func() { delete(e.observers, id) }
+}
+func (e *Editor) Document() *Document { return e.doc }
+func (e *Editor) Snapshot() Snapshot  { return e.doc.Snapshot() }
+func (e *Editor) Tool() Tool          { return e.tool }
+func (e *Editor) Brush() Brush {
+	if e.tool == HighlighterTool {
+		return e.highlighter
+	}
+	return e.pen
+}
+func (e *Editor) Viewport() Viewport            { return e.view }
+func (e *Editor) FingerDrawing() bool           { return e.options.FingerDrawing }
+func (e *Editor) EraserRadius() float64         { return e.radius }
+func (e *Editor) ActiveBuilder() *StrokeBuilder { return e.builder }
+func (e *Editor) ActiveBrush() Brush {
+	if e.builder != nil {
+		return e.builder.brush
+	}
+	return e.Brush()
+}
+func (e *Editor) Active() bool { return e.gesture != nil }
+func (e *Editor) State() EditorState {
+	return EditorState{e.tool, e.Brush(), e.view, len(e.selection), e.doc.CanUndo(), e.doc.CanRedo(), e.doc.Dirty(), e.Active()}
+}
+func (e *Editor) SetTool(t Tool) error {
+	if t > PanTool {
+		return ErrInvalid
+	}
+	if t == e.tool {
+		return nil
+	}
+	e.Cancel()
+	e.tool = t
+	e.emit(Update{State: true, Overlay: true})
+	return nil
+}
+func (e *Editor) SetBrush(b Brush) error {
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	old := e.pen
+	if b.Kind == Highlighter {
+		old = e.highlighter
+	}
+	if old == b {
+		return nil
+	}
+	if b.Kind == Highlighter {
+		e.highlighter = b
+	} else {
+		e.pen = b
+	}
+	e.emit(Update{State: true})
+	return nil
+}
+func (e *Editor) SetFingerDrawing(on bool) {
+	if on == e.options.FingerDrawing {
+		return
+	}
+	e.Cancel()
+	e.options.FingerDrawing = on
+	e.emit(Update{State: true})
+}
+func (e *Editor) SetEraserRadius(r float64) error {
+	if !finite(r) || r <= 0 {
+		return ErrInvalid
+	}
+	if r != e.radius {
+		e.radius = r
+		e.emit(Update{Overlay: true, State: true})
+	}
+	return nil
+}
+func (e *Editor) SelectionIDs() []StrokeID {
+	ids := make([]StrokeID, 0, len(e.selection))
+	for id := range e.selection {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+func (e *Editor) SelectionBounds() Rect {
+	r := EmptyRect()
+	for id := range e.selection {
+		if s, ok := e.doc.ViewStroke(id); ok {
+			r = r.Union(s.Bounds())
+		}
+	}
+	return r
+}
+func (e *Editor) SetSelection(ids []StrokeID, toggle bool) error {
+	for _, id := range ids {
+		if _, ok := e.doc.Stroke(id); !ok {
+			return ErrInvalid
+		}
+	}
+	e.Cancel()
+	before := e.SelectionIDs()
+	if !toggle {
+		clear(e.selection)
+	}
+	for _, id := range ids {
+		if toggle && e.selection[id] {
+			delete(e.selection, id)
+		} else {
+			e.selection[id] = true
+		}
+	}
+	if !slices.Equal(before, e.SelectionIDs()) {
+		e.emit(Update{Overlay: true, State: true})
+	}
+	return nil
+}
+func (e *Editor) ViewQuery(r Rect) []*Stroke { return e.doc.ViewQuery(r) }
+func (e *Editor) MarkSaved()                 { e.doc.MarkSaved(); e.emit(Update{State: true}) }
+func (e *Editor) Load(snapshot Snapshot) error {
+	d, err := NewDocument(snapshot, e.options.History)
+	if err != nil {
+		return err
+	}
+	e.Cancel()
+	old := e.doc.Snapshot()
+	e.docOff()
+	e.doc = d
+	e.bindDocument()
+	clear(e.selection)
+	e.view = DefaultViewport()
+	e.emit(Update{Change: Change{Before: old.strokes, After: snapshot.strokes}, Dry: true, Wet: true, Overlay: true, Viewport: true, State: true, Reset: true})
+	return nil
+}
+func (e *Editor) Decode(r io.Reader, options DecodeOptions) error {
+	s, err := Decode(r, options)
+	if err != nil {
+		return err
+	}
+	return e.Load(s)
+}
+func (e *Editor) Append(s *Stroke) (Change, error) { e.Cancel(); return e.doc.Append(s) }
+func (e *Editor) Clear() (Change, error)           { e.Cancel(); return e.doc.Clear() }
+func (e *Editor) DeleteSelection() (Change, error) { e.Cancel(); return e.doc.Remove(e.SelectionIDs()) }
+func (e *Editor) Undo() (Change, error)            { e.Cancel(); return e.doc.Undo() }
+func (e *Editor) Redo() (Change, error)            { e.Cancel(); return e.doc.Redo() }
+func (e *Editor) SetViewport(v Viewport) error {
+	if v.Validate() != nil {
+		return ErrInvalid
+	}
+	if e.gesture != nil && e.gesture.kind != PanTool {
+		return ErrActive
+	}
+	if e.view != v {
+		e.view = v
+		e.emit(Update{Viewport: true, Dry: true, Wet: true, Overlay: true, State: true})
+	}
+	return nil
+}
+func (e *Editor) Pan(delta Vec) error {
+	if !delta.Valid() {
+		return ErrInvalid
+	}
+	v := e.view
+	v.Translation = v.Translation.Add(delta)
+	return e.SetViewport(v)
+}
+func (e *Editor) Zoom(anchor Vec, factor float64) error {
+	v, err := e.view.ZoomAt(anchor, factor, .1, 8)
+	if err != nil {
+		return err
+	}
+	return e.SetViewport(v)
+}
+func (e *Editor) Pinch(anchor Vec, factor float64) error {
+	if e.gesture != nil {
+		if e.gesture.device != Finger {
+			return ErrActive
+		}
+		e.Cancel()
+	}
+	return e.Zoom(anchor, factor)
+}
+func (e *Editor) ResetViewport() error { return e.SetViewport(DefaultViewport()) }
+func (e *Editor) Fit(size Vec) error {
+	bounds := EmptyRect()
+	for s := range e.doc.Strokes() {
+		bounds = bounds.Union(s.Bounds())
+	}
+	v, err := FitViewport(bounds, size, 32, .1, 8)
+	if err != nil {
+		return err
+	}
+	return e.SetViewport(v)
+}
+
+// Overlay returns the current marquee/lasso in world coordinates by value.
+func (e *Editor) Marquee() (Rect, bool) {
+	g := e.gesture
+	if g != nil && g.kind == RectangleTool && g.transform == 0 {
+		return Rectangle(g.start, g.last), true
+	}
+	return Rect{}, false
+}
+func (e *Editor) Lasso() []Vec {
+	if g := e.gesture; g != nil && g.kind == LassoTool && g.transform == 0 {
+		return slices.Clone(g.lasso)
+	}
+	return nil
+}
+
+// LassoPoints borrows an iterator until the next input or cancellation.
+func (e *Editor) LassoPoints() iter.Seq[Vec] {
+	if g := e.gesture; g != nil && g.kind == LassoTool && g.transform == 0 {
+		return slices.Values(g.lasso)
+	}
+	return slices.Values([]Vec(nil))
+}
+func (e *Editor) Cursor() (Vec, bool) { return e.cursor, e.cursorValid }
+
+// SelectionHandles returns four corner handles and the rotation handle in local
+// screen DIPs. Selection itself remains in world coordinates.
+func (e *Editor) SelectionHandles() ([5]Vec, bool) {
+	r := e.SelectionBounds()
+	if r.Empty() {
+		return [5]Vec{}, false
+	}
+	a, z := e.view.WorldToScreen(r.Min), e.view.WorldToScreen(r.Max)
+	return [5]Vec{a, {z.X, a.Y}, z, {a.X, z.Y}, {(a.X + z.X) / 2, a.Y - 28}}, true
+}
+func (e *Editor) Cancel() {
+	g := e.gesture
+	if g == nil {
+		return
+	}
+	var c Change
+	if g.tx != nil {
+		c = g.tx.Changes()
+		g.tx.Cancel()
+		c.Before, c.After = c.After, c.Before
+		c.Preview = true
+	}
+	e.gesture = nil
+	e.builder = nil
+	e.emit(Update{Change: c, Dry: g.tx != nil, Wet: true, Overlay: true, State: true})
+}
+func (e *Editor) Pointer(in PointerInput) error {
+	if in.Kind > Cancel || in.Device > Finger {
+		return ErrInvalid
+	}
+	if in.Kind == Cancel {
+		e.Cancel()
+		return nil
+	}
+	if in.Sample.Validate() != nil {
+		return ErrInvalid
+	}
+	e.cursor = in.Sample.Position
+	e.cursorValid = true
+	if in.Kind == Press {
+		return e.press(in)
+	}
+	g := e.gesture
+	if g == nil {
+		if e.tool == WholeEraserTool || e.tool == PartialEraserTool {
+			e.emit(Update{Overlay: true})
+		}
+		return nil
+	}
+	if g.device != in.Device || g.button != in.Button {
+		return nil
+	}
+	p := g.view.ScreenToWorld(in.Sample.Position)
+	if !p.Valid() {
+		return ErrInvalid
+	}
+	if g.kind == PanTool {
+		delta := in.Sample.Position.Sub(g.screenStart)
+		v := g.view
+		v.Translation = v.Translation.Add(delta)
+		if err := e.SetViewport(v); err != nil {
+			return err
+		}
+		if in.Kind == Release {
+			e.gesture = nil
+			e.emit(Update{State: true})
+		}
+		return nil
+	}
+	if e.builder != nil {
+		s := in.Sample
+		s.Position = p
+		if in.Kind == Release {
+			last, _ := e.builder.LastSample()
+			s.Pressure, s.PressureKnown, s.TiltX, s.TiltY, s.Twist = last.Pressure, last.PressureKnown, last.TiltX, last.TiltY, last.Twist
+		}
+		if err := e.builder.Add(s); err != nil {
+			return err
+		}
+		if in.Kind == Release {
+			id, err := e.doc.NextID()
+			if err != nil {
+				return err
+			}
+			stroke, err := e.builder.Finish(id)
+			if err != nil {
+				return err
+			}
+			e.builder = nil
+			e.gesture = nil
+			_, err = e.doc.Append(stroke)
+			return err
+		}
+		e.emit(Update{Wet: true})
+		return nil
+	}
+	if g.transform != 0 {
+		if err := e.previewTransform(p); err != nil {
+			return err
+		}
+	} else if g.kind == WholeEraserTool || g.kind == PartialEraserTool {
+		if err := e.eraseTo(p); err != nil {
+			return err
+		}
+	} else {
+		g.last = p
+		if g.kind == LassoTool && (len(g.lasso) == 0 || p.Sub(g.lasso[len(g.lasso)-1]).Length()*g.view.Scale >= 1) {
+			g.lasso = append(g.lasso, p)
+		}
+		e.emit(Update{Overlay: true})
+	}
+	if in.Kind == Release {
+		if g.tx != nil {
+			e.gesture = nil
+			_, err := g.tx.Commit()
+			if err != nil {
+				e.gesture = g
+			}
+			e.emit(Update{Overlay: true, State: true})
+			return err
+		}
+		var ids []StrokeID
+		var err error
+		clickDistance := p.Sub(g.start).Length() * g.view.Scale
+		if g.kind == LassoTool {
+			// A closed lasso ends near its start despite traversing a large area.
+			// Classify it by the traveled path, not the final endpoint distance.
+			clickDistance = 0
+			for i := 1; i < len(g.lasso) && clickDistance < 3; i++ {
+				clickDistance += g.lasso[i].Sub(g.lasso[i-1]).Length() * g.view.Scale
+			}
+		}
+		if clickDistance < 3 {
+			candidates := e.doc.Query(Rectangle(p, p).Expand(3 / g.view.Scale))
+			for i := len(candidates) - 1; i >= 0; i-- {
+				var hit bool
+				hit, err = HitStroke(candidates[i], p, 3/g.view.Scale)
+				if hit {
+					ids = []StrokeID{candidates[i].ID()}
+					break
+				}
+			}
+		} else if g.kind == RectangleTool {
+			r := Rectangle(g.start, p)
+			ids, err = SelectRectangle(e.doc.Query(r), r)
+		} else {
+			r := EmptyRect()
+			for _, v := range g.lasso {
+				r = r.Union(Rectangle(v, v))
+			}
+			ids, err = SelectLasso(e.doc.Query(r), g.lasso)
+		}
+		if err != nil {
+			return err
+		}
+		e.gesture = nil
+		if err = e.SetSelection(ids, g.toggle); err != nil {
+			return err
+		}
+		e.emit(Update{Overlay: true, State: true})
+	}
+	return nil
+}
+func (e *Editor) press(in PointerInput) error {
+	if e.gesture != nil {
+		return nil
+	}
+	if in.Button != 0 && in.Button != 2 {
+		return nil
+	}
+	g := &editorGesture{kind: e.tool, device: in.Device, button: in.Button, start: e.view.ScreenToWorld(in.Sample.Position), last: e.view.ScreenToWorld(in.Sample.Position), screenStart: in.Sample.Position, view: e.view, toggle: in.Shift, radius: e.radius / e.view.Scale}
+	if !g.start.Valid() {
+		return ErrInvalid
+	}
+	if in.Pan || in.Button == 2 || in.Device == Finger && !e.options.FingerDrawing {
+		g.kind = PanTool
+	}
+	if g.kind == PanTool {
+		e.gesture = g
+		e.emit(Update{State: true})
+		return nil
+	}
+	if g.kind == PenTool || g.kind == HighlighterTool {
+		options := e.options.Model
+		options.WorldUnitsPerDIP = 1 / e.view.Scale
+		b, err := NewStrokeBuilder(e.Brush(), options)
+		if err != nil {
+			return err
+		}
+		s := in.Sample
+		s.Position = g.start
+		if err = b.Add(s); err != nil {
+			return err
+		}
+		e.builder = b
+		e.gesture = g
+		e.emit(Update{Wet: true, State: true})
+		return nil
+	}
+	if g.kind == WholeEraserTool || g.kind == PartialEraserTool {
+		tx, err := e.doc.Begin()
+		if err != nil {
+			return err
+		}
+		g.tx = tx
+		g.replacements = make(map[StrokeID][]*Stroke)
+		g.owners = make(map[StrokeID]StrokeID)
+		e.gesture = g
+		if err = e.eraseTo(g.start); err != nil {
+			e.Cancel()
+			return err
+		}
+		e.emit(Update{Overlay: true, State: true})
+		return nil
+	}
+	if !in.Shift && len(e.selection) > 0 {
+		if handles, ok := e.SelectionHandles(); ok {
+			for i, h := range handles {
+				if h.Sub(in.Sample.Position).Length() <= 9 {
+					g.transform = 2
+					if i == 4 {
+						g.transform = 3
+					}
+					break
+				}
+			}
+		}
+		if g.transform == 0 && e.SelectionBounds().Contains(g.start) {
+			g.transform = 1
+		}
+		if g.transform != 0 {
+			tx, err := e.doc.Begin()
+			if err != nil {
+				return err
+			}
+			g.tx = tx
+			g.originals = make(map[StrokeID]*Stroke, len(e.selection))
+			for id := range e.selection {
+				s, _ := e.doc.Stroke(id)
+				g.originals[id] = s
+			}
+			g.pivot = e.SelectionBounds().Center()
+		}
+	}
+	if g.kind == LassoTool {
+		g.lasso = append(g.lasso, g.start)
+	}
+	e.gesture = g
+	e.emit(Update{Overlay: true, State: true})
+	return nil
+}
+func (e *Editor) eraseTo(p Vec) error {
+	g := e.gesture
+	mode := ErasePartial
+	if g.kind == WholeEraserTool {
+		mode = EraseWhole
+	}
+	eraser := Eraser{From: g.last, To: p, Radius: g.radius, Mode: mode}
+	candidates := e.doc.ViewQuery(Rectangle(g.last, p).Expand(g.radius))
+	touched := make(map[StrokeID]bool)
+	var before, after []*Stroke
+	for _, s := range candidates {
+		owner := s.ID()
+		if o, ok := g.owners[owner]; ok {
+			owner = o
+		}
+		if touched[owner] {
+			continue
+		}
+		touched[owner] = true
+		parts, ok := g.replacements[owner]
+		if !ok {
+			original, found := e.doc.Stroke(owner)
+			if !found {
+				continue
+			}
+			parts = []*Stroke{original}
+		}
+		next := make([]*Stroke, 0, len(parts))
+		changed := false
+		for _, part := range parts {
+			fragments, err := EraseStroke(part, eraser, e.doc.NextID)
+			if err != nil {
+				return err
+			}
+			if len(fragments) != 1 || fragments[0] != part {
+				changed = true
+			}
+			next = append(next, fragments...)
+		}
+		if !changed {
+			continue
+		}
+		if err := g.tx.Replace(owner, next); err != nil {
+			return err
+		}
+		before = append(before, parts...)
+		after = append(after, next...)
+		g.replacements[owner] = next
+		for _, part := range next {
+			g.owners[part.ID()] = owner
+		}
+	}
+	g.last = p
+	if len(before) > 0 || len(after) > 0 {
+		e.emit(Update{Change: Change{Before: before, After: after, Preview: true}, Dry: true, Overlay: true})
+	} else {
+		e.emit(Update{Overlay: true})
+	}
+	return nil
+}
+func (e *Editor) previewTransform(p Vec) error {
+	g := e.gesture
+	t := Transform{Pivot: g.pivot, Scale: 1}
+	switch g.transform {
+	case 1:
+		t.Translation = p.Sub(g.start)
+	case 2:
+		d := g.start.Sub(g.pivot).Length()
+		if d > 0 {
+			t.Scale = clamp(p.Sub(g.pivot).Length()/d, .01, 100)
+		}
+	case 3:
+		a, z := g.start.Sub(g.pivot), p.Sub(g.pivot)
+		t.Rotation = math.Atan2(z.Y, z.X) - math.Atan2(a.Y, a.X)
+	}
+	var before, after []*Stroke
+	for id, s := range g.originals {
+		old, _ := e.doc.ViewStroke(id)
+		next, err := TransformStroke(s, t)
+		if err != nil {
+			return err
+		}
+		if err = g.tx.Replace(id, []*Stroke{next}); err != nil {
+			return err
+		}
+		before = append(before, old)
+		after = append(after, next)
+	}
+	g.last = p
+	e.emit(Update{Change: Change{Before: before, After: after, Preview: true}, Dry: true, Overlay: true})
+	return nil
+}
+func (e *Editor) TransformSelection(t Transform) (Change, error) {
+	e.Cancel()
+	tx, err := e.doc.Begin()
+	if err != nil {
+		return Change{}, err
+	}
+	for id := range e.selection {
+		s, _ := e.doc.Stroke(id)
+		next, err := TransformStroke(s, t)
+		if err != nil {
+			tx.Cancel()
+			return Change{}, err
+		}
+		if err = tx.Replace(id, []*Stroke{next}); err != nil {
+			tx.Cancel()
+			return Change{}, err
+		}
+	}
+	change, err := tx.Commit()
+	if err != nil {
+		tx.Cancel()
+	}
+	return change, err
+}

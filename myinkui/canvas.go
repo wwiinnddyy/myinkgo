@@ -1,0 +1,192 @@
+package myinkui
+
+import (
+	"errors"
+	"log"
+	"math"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	ink "github.com/wwiinnddyy/myinkgo"
+)
+
+// Canvas mounts an editable ink surface. Construct it inside a MyGo component;
+// its subscription and rendering resources follow that component's lifetime.
+// Editor mutations and pointer callbacks must run on the owning UI thread.
+func Canvas(editor *ink.Editor, attrs ...style.Attr) ui.Element {
+	return CanvasWithOptions(editor, Options{}, attrs...)
+}
+
+// CanvasWithOptions is Canvas with an injectable arrival clock, error callback,
+// cache targets and work counters. Attributes override the default paper style;
+// handlers added to the returned element compose with its pointer/key handlers.
+func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr) ui.Element {
+	r := newRenderer(editor, options)
+	normalizer := newPointerInput(options.Clock)
+	alive, space, releasing := true, false, false
+	report := options.OnError
+	if report == nil {
+		report = func(err error) { log.Printf("myinkui: %v", err) }
+	}
+	repaint := func(el ui.Element) {
+		if options.Stats != nil {
+			options.Stats.RepaintRequests++
+		}
+		el.Repaint()
+	}
+	cancel := func() {
+		space, releasing = false, false
+		normalizer.reset()
+		editor.Cancel()
+	}
+	root := ui.Box().Focusable().Role(ui.RoleRegion).Label("Ink canvas").Style(
+		style.Background(style.RGB(255, 255, 255)),
+		style.MinWidth(0), style.MinHeight(0),
+		style.Width(style.Fill), style.Height(style.Fill), style.Overflow(style.Clip),
+	).Style(attrs...)
+	var dry, wet, overlay ui.Element
+	root.Children(func() {
+		layer := func() ui.Element {
+			return ui.Box().PassThrough(true).Style(
+				style.Position(style.Absolute), style.Left(0), style.Top(0),
+				style.Width(style.Fill), style.Height(style.Fill),
+			)
+		}
+		dry = layer().Draw(r.dryPaint)
+		wet = layer().Draw(r.wetPaint)
+		overlay = layer().Draw(r.overlayPaint)
+	})
+	off := editor.Observe(func(update ink.Update) {
+		if !alive {
+			return
+		}
+		if !editor.Active() {
+			normalizer.reset()
+		}
+		r.update(update)
+		if update.Dry || update.Viewport || update.Reset {
+			repaint(dry)
+		}
+		if update.Wet || update.Viewport || update.Reset {
+			repaint(wet)
+		}
+		if update.Overlay || update.Viewport || update.Reset {
+			repaint(overlay)
+		}
+	})
+	// MyGo may synthesize a final move from PointerUp before PointerRelease.
+	// Observe the public capture phase so its release-state pressure is never
+	// appended as another in-contact sample. Real zero-pressure moves still pass.
+	root.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Kind == ui.InputPointerUp {
+			releasing = true
+		} else if ev.Kind == ui.InputPointerDown {
+			releasing = false
+		}
+	})
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if !alive {
+			return
+		}
+		if releasing && ev.Kind == ui.PointerMove {
+			return
+		}
+		if ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel {
+			releasing = false
+		}
+		if ev.Kind == ui.PointerCancel {
+			space = false
+		}
+		in, deliver, err := normalizer.normalize(ev, space)
+		if err != nil {
+			report(err)
+			return
+		}
+		if !deliver {
+			return
+		}
+		if options.Stats != nil && in.Kind != ink.Cancel {
+			options.Stats.PointerSamples++
+		}
+		if err = editor.Pointer(in); err != nil {
+			report(err)
+		}
+		if !editor.Active() {
+			normalizer.reset()
+		}
+	}).OnScroll(func(ev ui.ScrollEvent) bool {
+		if !alive {
+			return false
+		}
+		anchor := ink.Vec{X: float64(ev.X), Y: float64(ev.Y)}
+		delta := ink.Vec{X: float64(ev.DX), Y: float64(ev.DY)}
+		if !anchor.Valid() || !delta.Valid() {
+			report(ink.ErrInvalid)
+			return true
+		}
+		var err error
+		if ev.Mods&(ui.Ctrl|ui.Cmd) != 0 {
+			err = editor.Zoom(anchor, math.Exp(-delta.Y*.002))
+		} else {
+			err = editor.Pan(ink.Vec{X: -delta.X, Y: -delta.Y})
+		}
+		// Navigation is deliberately frozen during contact ink/edit gestures.
+		if err != nil && !errors.Is(err, ink.ErrActive) {
+			report(err)
+		}
+		return true
+	}).OnPinch(func(ev ui.Pinch) {
+		if !alive {
+			return
+		}
+		anchor := ink.Vec{X: float64(ev.X), Y: float64(ev.Y)}
+		factor := float64(ev.Scale)
+		if !anchor.Valid() || !validNumber(factor) || factor <= 0 || !validNumber(float64(ev.Rotation)) {
+			report(ink.ErrInvalid)
+			return
+		}
+		if err := editor.Pinch(anchor, factor); err != nil && !errors.Is(err, ink.ErrActive) {
+			report(err)
+		}
+	}).OnKey(func(ev ui.KeyEvent) bool {
+		if !alive {
+			return false
+		}
+		var err error
+		switch {
+		case ev.Key == ui.KeySpace && ev.Mods == 0:
+			space = true
+		case ev.Key == ui.KeyEscape:
+			cancel()
+		case (ev.Key == ui.KeyDelete || ev.Key == ui.KeyBackspace) && ev.Mods == 0:
+			_, err = editor.DeleteSelection()
+		case ev.Key == ui.KeyZ && ev.Mods == ui.Cmd:
+			_, err = editor.Undo()
+		case ev.Key == ui.KeyZ && ev.Mods == ui.Cmd|ui.Shift || ev.Key == ui.KeyY && ev.Mods == ui.Ctrl:
+			_, err = editor.Redo()
+		default:
+			return false
+		}
+		if err != nil {
+			report(err)
+		}
+		return true
+	}).OnKeyUp(func(ev ui.KeyEvent) bool {
+		if alive && ev.Key == ui.KeySpace {
+			space = false
+			return true
+		}
+		return false
+	}).OnFocus(func(focused bool) {
+		if alive && !focused {
+			cancel()
+		}
+	})
+	ui.OnCleanup(func() {
+		alive = false
+		off()
+		cancel()
+		r.dispose()
+	})
+	return root
+}
