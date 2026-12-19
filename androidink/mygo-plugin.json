@@ -1,0 +1,15 @@
+{
+  "mobile": {
+    "id": "myinkgo_androidink",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "AndroidInkPlugin",
+      "dependencies": [
+        "androidx.ink:ink-authoring:1.0.0",
+        "androidx.ink:ink-brush:1.0.0",
+        "androidx.ink:ink-strokes:1.0.0",
+        "androidx.input:input-motionprediction:1.0.1"
+      ]
+    }
+  }
+}

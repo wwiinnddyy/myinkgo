@@ -2,7 +2,24 @@
 // All view and rendering operations run on the owning MyGo UI thread.
 package myinkui
 
-import ink "github.com/wwiinnddyy/myinkgo"
+import (
+	ink "github.com/wwiinnddyy/myinkgo"
+)
+
+// WetOverlay lets an optional platform low-latency layer (such as Android's
+// Jetpack Ink InProgressStrokesView in package androidink) render the active
+// wet stroke directly above the dry tiles while delivering raw samples back
+// to the Editor. When nil (default), myinkui paints wet ink on its MyGo layer.
+type WetOverlay interface {
+	// Mount creates the overlay element inside Canvas's root container.
+	Mount(editor *ink.Editor, onError func(error), onSample func(SampleInfo))
+	// SyncBrush updates the native wet layer when brush, tool, or zoom changes.
+	SyncBrush(brush ink.Brush, tool ink.Tool, fingerDrawing bool, viewportScale float64)
+	// Cancel discards any active native wet stroke.
+	Cancel()
+	// Dispose releases native overlay resources and event listeners.
+	Dispose()
+}
 
 // RenderMode chooses between the default #3770 wet/dry separated tiled layers
 // and pre-#3770 / comparison baselines. None of the baseline modes claim to be
@@ -42,6 +59,7 @@ type Options struct {
 	ScrollZoomSensitivity        float64 // Default 0.002 per wheel unit (valid 0.0005..0.01).
 	ForceWetPolyline             bool    // When true, wet ink renders with constant-width StrokePolyline to avoid path masks.
 	NaiveHighlighterOverlap      bool    // Comparison only: when true, translucent highlighters draw directly so overlaps darken.
+	WetOverlay                   WetOverlay
 	RenderMode                   RenderMode
 	Stats                        *Stats
 }

@@ -196,3 +196,55 @@ func TestRenderDirectSeparatedSkipsDryRedrawAndZeroCanvases(t *testing.T) {
 		t.Fatalf("direct separated mode should create 0 canvases, got %d", stats.CanvasCreations)
 	}
 }
+
+type fakeWetOverlay struct {
+	mounted  bool
+	syncs    int
+	cancels  int
+	disposed bool
+}
+
+func (f *fakeWetOverlay) Mount(_ *ink.Editor, _ func(error), _ func(SampleInfo)) {
+	f.mounted = true
+}
+func (f *fakeWetOverlay) SyncBrush(_ ink.Brush, _ ink.Tool, _ bool, _ float64) {
+	f.syncs++
+}
+func (f *fakeWetOverlay) Cancel() {
+	f.cancels++
+}
+func (f *fakeWetOverlay) Dispose() {
+	f.disposed = true
+}
+
+func TestCanvasWetOverlayLifecycle(t *testing.T) {
+	e, err := ink.NewEditor(ink.Snapshot{}, ink.EditorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov := &fakeWetOverlay{}
+	tester := ui.NewTester(func() {
+		CanvasWithOptions(e, Options{WetOverlay: ov})
+	}, 400, 300)
+
+	if !ov.mounted || ov.syncs == 0 {
+		t.Fatalf("overlay not mounted/synced: %+v", ov)
+	}
+	_ = e.SetTool(ink.HighlighterTool)
+	tester.Frame()
+	if ov.syncs < 2 {
+		t.Fatalf("expected SyncBrush on tool change, got %d", ov.syncs)
+	}
+	if err := tester.Focus("Ink canvas"); err != nil {
+		t.Fatal(err)
+	}
+	tester.KeyPress(0, ui.KeyEscape)
+	tester.KeyRelease(0, ui.KeyEscape)
+	if ov.cancels == 0 {
+		t.Fatal("expected Escape to cancel WetOverlay")
+	}
+	tester.Close()
+	if !ov.disposed {
+		t.Fatal("expected Dispose on cleanup")
+	}
+}

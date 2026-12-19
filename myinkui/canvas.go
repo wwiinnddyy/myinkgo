@@ -54,11 +54,15 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 		}
 		el.Repaint()
 	}
+	wetOverlay := options.WetOverlay
 	cancel := func() {
 		space, releasing = false, false
 		touchDrawing, endScrollPending = false, false
 		clear(downTouches)
 		normalizer.reset()
+		if wetOverlay != nil {
+			wetOverlay.Cancel()
+		}
 		editor.Cancel()
 	}
 	root := ui.Box().Focusable().Role(ui.RoleRegion).Label("Ink canvas").Style(
@@ -79,18 +83,32 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			combined = layer().Draw(func(p *ui.Painter, box ui.Rect) {
 				r.stats.CombinedRedraws++
 				r.dryPaint(p, box)
-				r.wetPaint(p, box)
+				if wetOverlay == nil {
+					r.wetPaint(p, box)
+				}
 			})
 		case RenderDirectUntiled:
 			combined = layer().Draw(func(p *ui.Painter, box ui.Rect) {
-				r.directPaint(p, box)
+				if wetOverlay == nil {
+					r.directPaint(p, box)
+				} else {
+					r.directDryPaint(p, box)
+				}
 			})
 		case RenderDirectSeparated:
 			dry = layer().Draw(r.directDryPaint)
-			wet = layer().Draw(r.directWetPaint)
+			if wetOverlay == nil {
+				wet = layer().Draw(r.directWetPaint)
+			}
 		default:
 			dry = layer().Draw(r.dryPaint)
-			wet = layer().Draw(r.wetPaint)
+			if wetOverlay == nil {
+				wet = layer().Draw(r.wetPaint)
+			}
+		}
+		if wetOverlay != nil {
+			wetOverlay.Mount(editor, report, options.OnSample)
+			wetOverlay.SyncBrush(editor.Brush(), editor.Tool(), editor.FingerDrawing(), editor.Viewport().Scale)
 		}
 		overlay = layer().Draw(r.overlayPaint)
 	})
@@ -102,15 +120,18 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			normalizer.reset()
 		}
 		r.update(update)
+		if wetOverlay != nil && (update.State || update.Viewport || update.Reset) {
+			wetOverlay.SyncBrush(editor.Brush(), editor.Tool(), editor.FingerDrawing(), editor.Viewport().Scale)
+		}
 		if r.renderMode == RenderCombined || r.renderMode == RenderDirectUntiled {
-			if update.Dry || update.Wet || update.Viewport || update.Reset {
+			if update.Dry || (wetOverlay == nil && update.Wet) || update.Viewport || update.Reset {
 				repaint(combined)
 			}
 		} else {
 			if update.Dry || update.Viewport || update.Reset {
 				repaint(dry)
 			}
-			if update.Wet || update.Viewport || update.Reset {
+			if wetOverlay == nil && (update.Wet || update.Viewport || update.Reset) {
 				repaint(wet)
 			}
 		}
@@ -333,6 +354,9 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 		alive = false
 		off()
 		cancel()
+		if wetOverlay != nil {
+			wetOverlay.Dispose()
+		}
 		r.dispose()
 	})
 	return root
