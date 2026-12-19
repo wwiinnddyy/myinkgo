@@ -13,21 +13,27 @@ import (
 // speeds are input DIPs/second. Every nonzero numeric field must be positive.
 // The builder and its borrowed views have a single owner.
 type ModelOptions struct {
-	RetainRaw                 bool
-	WorldUnitsPerDIP          float64 // Default 1; captured when the gesture starts.
-	WobbleSlowMS              float64 // Default 12, at zero input speed.
-	WobbleFastMS              float64 // Default 2, at AdaptiveSpeed and above.
-	SpringSlowMS              float64 // Default 12.
-	SpringFastMS              float64 // Default 6.
-	AdaptiveSpeed             float64 // Default 300 input DIPs/second.
-	SampleRate                float64 // Default 240 Hz; source samples are never downsampled.
-	MissingPressureResponseMS float64 // Default 24.
+	RetainRaw                  bool
+	WorldUnitsPerDIP           float64 // Default 1; captured when the gesture starts.
+	WobbleSlowMS               float64 // Default 12, at zero input speed.
+	WobbleFastMS               float64 // Default 2, at AdaptiveSpeed and above.
+	SpringSlowMS               float64 // Default 12.
+	SpringFastMS               float64 // Default 6.
+	AdaptiveSpeed              float64 // Default 300 input DIPs/second.
+	SampleRate                 float64 // Default 240 Hz; source samples are never downsampled.
+	MissingPressureResponseMS  float64 // Default 24.
+	MissingPressureMinFraction float64 // Default 0.4, valid (0, 1]. High-speed radius factor without pressure.
+	MissingPressureSpeed       float64 // Default 1000 input DIPs/second.
+	MaxIntegrationSteps        int     // Default 64, valid [0, 128]. Zero selects default.
+	DisablePrediction          bool    // When true, Prediction returns no provisional catch-up tail.
+	MaxPredictionSteps         int     // Default 24, valid [0, 64]. Zero selects default.
+	PredictionSnapDIP          float64 // Default 0.05 DIP; endpoint snap threshold for catch-up tail.
 }
 
 // ModelStats counts work since construction, including across reuse. Steps counts
 // authoritative output steps, not the initial dot or replaceable predictions.
-// LastSteps is at most 64 for Add and at most 24 for Finish. PredictionSteps
-// describes the most recent Prediction call (at most 24).
+// LastSteps is at most MaxIntegrationSteps for Add and at most MaxPredictionSteps
+// for Finish. PredictionSteps describes the most recent Prediction call.
 type ModelStats struct {
 	Samples, Steps             uint64
 	LastSteps, PredictionSteps int
@@ -54,7 +60,7 @@ type StrokeBuilder struct {
 	interval   float64
 	points     []Point
 	raw        []Sample
-	prediction [24]Point
+	prediction [64]Point
 	state      modelState
 	last       Sample
 	origin     float64
@@ -72,8 +78,14 @@ func NewStrokeBuilder(brush Brush, options ModelOptions) (*StrokeBuilder, error)
 	if err := brush.Validate(); err != nil {
 		return nil, err
 	}
-	fields := []*float64{&options.WorldUnitsPerDIP, &options.WobbleSlowMS, &options.WobbleFastMS, &options.SpringSlowMS, &options.SpringFastMS, &options.AdaptiveSpeed, &options.SampleRate, &options.MissingPressureResponseMS}
-	defaults := [...]float64{1, 12, 2, 12, 6, 300, 240, 24}
+	fields := []*float64{
+		&options.WorldUnitsPerDIP, &options.WobbleSlowMS, &options.WobbleFastMS,
+		&options.SpringSlowMS, &options.SpringFastMS, &options.AdaptiveSpeed,
+		&options.SampleRate, &options.MissingPressureResponseMS,
+		&options.MissingPressureMinFraction, &options.MissingPressureSpeed,
+		&options.PredictionSnapDIP,
+	}
+	defaults := [...]float64{1, 12, 2, 12, 6, 300, 240, 24, .4, 1000, .05}
 	for i, p := range fields {
 		if *p == 0 {
 			*p = defaults[i]
@@ -81,6 +93,21 @@ func NewStrokeBuilder(brush Brush, options ModelOptions) (*StrokeBuilder, error)
 		if !finite(*p) || *p <= 0 || !finite(1 / *p) {
 			return nil, ErrInvalid
 		}
+	}
+	if options.MissingPressureMinFraction > 1 {
+		return nil, ErrInvalid
+	}
+	if options.MaxIntegrationSteps == 0 {
+		options.MaxIntegrationSteps = 64
+	}
+	if options.MaxIntegrationSteps < 1 || options.MaxIntegrationSteps > 128 {
+		return nil, ErrInvalid
+	}
+	if options.MaxPredictionSteps == 0 {
+		options.MaxPredictionSteps = 24
+	}
+	if options.MaxPredictionSteps < 1 || options.MaxPredictionSteps > 64 {
+		return nil, ErrInvalid
 	}
 	brush = brush.normalized()
 	interval := 1000 / options.SampleRate
@@ -195,12 +222,13 @@ func (b *StrokeBuilder) Add(s Sample) error {
 	if cursor.segment < b.base {
 		cursor = modelCursor{segment: b.base}
 	}
-	var output [64]Point
+	var output [128]Point
 	steps := 1
+	maxSteps := b.options.MaxIntegrationSteps
 	if b.brush.Smoothing == SmoothingNatural && dt > 0 {
 		n := math.Ceil(dt / b.interval)
-		if n >= 64 {
-			steps = 64
+		if n >= float64(maxSteps) {
+			steps = maxSteps
 		} else {
 			steps = max(1, int(n))
 		}
@@ -213,7 +241,7 @@ func (b *StrokeBuilder) Add(s Sample) error {
 	adapt := clamp(speed/b.options.AdaptiveSpeed, 0, 1)
 	wobbleTau := lerp(b.options.WobbleSlowMS, b.options.WobbleFastMS, adapt)
 	springTau := lerp(b.options.SpringSlowMS, b.options.SpringFastMS, adapt)
-	missingTarget := 1 - .6*clamp(speed/1000, 0, 1)
+	missingTarget := lerp(1, b.options.MissingPressureMinFraction, clamp(speed/b.options.MissingPressureSpeed, 0, 1))
 	for i := range steps {
 		previousOutput := state.position
 		t0, t1 := float64(i)/float64(steps), float64(i+1)/float64(steps)
@@ -302,17 +330,9 @@ func springLinear(x, velocity, a, z Vec, dt, tau float64) (Vec, Vec) {
 
 func (b *StrokeBuilder) radius(s Sample, missing float64, direction Vec) float64 {
 	if s.PressureKnown {
-		return b.brush.RadiusAt(s.Pressure, direction)
+		return b.brush.RadiusForSample(s, direction)
 	}
-	radius := b.brush.Width / 2
-	if b.brush.Kind != Highlighter && b.brush.Tip != MarkerTip && b.brush.MissingPressure != ConstantPressure {
-		radius *= missing
-	}
-	if b.brush.Tip == ChiselTip && (direction.X != 0 || direction.Y != 0) {
-		delta := math.Atan2(direction.Y, direction.X) - b.brush.NibAngle*math.Pi/180
-		radius *= math.Hypot(b.brush.NibAspect*math.Cos(delta), math.Sin(delta))
-	}
-	return radius
+	return b.brush.radiusCore(s.Pressure, direction, missing, true, s.TiltX, s.TiltY, s.Twist)
 }
 
 func (b *StrokeBuilder) anchor(sequence uint64) Sample {
@@ -369,7 +389,11 @@ func modelSample(a, z Sample, t float64) Sample {
 // builder call. It never modifies authoritative output or feeds back into Add.
 // The tail stays on the segment toward the last contact, never beyond it.
 func (b *StrokeBuilder) Prediction() []Point {
-	n := b.catchUp(b.prediction[:])
+	if b.options.DisablePrediction {
+		b.stats.PredictionSteps = 0
+		return nil
+	}
+	n := b.catchUp(b.prediction[:b.options.MaxPredictionSteps])
 	b.stats.PredictionSteps = n
 	return b.prediction[:n]
 }
@@ -426,7 +450,7 @@ func (b *StrokeBuilder) catchUp(output []Point) int {
 		wobble = w
 		position := modelMix(start, last.Position, progress)
 		// Endpoint inclusion is bounded even for exceptional tuning or large lag.
-		final := i == len(output)-1 || last.Position.Sub(position).Length()/b.options.WorldUnitsPerDIP <= .05
+		final := i == len(output)-1 || last.Position.Sub(position).Length()/b.options.WorldUnitsPerDIP <= b.options.PredictionSnapDIP
 		if final {
 			position = last.Position
 		}
@@ -455,8 +479,8 @@ func (b *StrokeBuilder) Finish(id StrokeID) (*Stroke, error) {
 	if !b.active || id == 0 || uint64(id) == math.MaxUint64 {
 		return nil, ErrInvalid
 	}
-	var tail [24]Point
-	n := b.catchUp(tail[:])
+	var tail [64]Point
+	n := b.catchUp(tail[:b.options.MaxPredictionSteps])
 	// Validate before ownership transfer, including extreme finite numeric ranges.
 	for _, p := range tail[:n] {
 		if p.Validate() != nil {

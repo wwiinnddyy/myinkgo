@@ -51,9 +51,87 @@ type PointerInput struct {
 	Button     int
 	Shift, Pan bool
 }
+// EraserOptions configures the speed-responsive eraser curve. Zero selects defaults.
+type EraserOptions struct {
+	RefSpeed float64 // Default 1200 world units/second.
+	MinScale float64 // Default 0.5, radius multiplier at zero speed.
+	MaxScale float64 // Default 2.5, radius multiplier at RefSpeed and above.
+}
+
+func (o EraserOptions) withDefaults() (EraserOptions, error) {
+	if o.RefSpeed == 0 {
+		o.RefSpeed = 1200
+	}
+	if o.MinScale == 0 {
+		o.MinScale = .5
+	}
+	if o.MaxScale == 0 {
+		o.MaxScale = 2.5
+	}
+	if !finite(o.RefSpeed) || o.RefSpeed <= 0 || !finite(o.MinScale) || o.MinScale <= 0 || !finite(o.MaxScale) || o.MaxScale < o.MinScale {
+		return EraserOptions{}, ErrInvalid
+	}
+	return o, nil
+}
+
+// ViewportOptions configures zoom limits and fit margin. Zero selects defaults.
+type ViewportOptions struct {
+	MinScale  float64 // Default 0.1.
+	MaxScale  float64 // Default 8.
+	FitMargin float64 // Default 32 DIPs.
+}
+
+func (o ViewportOptions) withDefaults() (ViewportOptions, error) {
+	if o.MinScale == 0 {
+		o.MinScale = .1
+	}
+	if o.MaxScale == 0 {
+		o.MaxScale = 8
+	}
+	if o.FitMargin == 0 {
+		o.FitMargin = 32
+	}
+	if !finite(o.MinScale) || o.MinScale <= 0 || !finite(o.MaxScale) || o.MaxScale < o.MinScale || !finite(o.FitMargin) || o.FitMargin < 0 {
+		return ViewportOptions{}, ErrInvalid
+	}
+	return o, nil
+}
+
+// InteractionOptions configures hit-testing tolerances and handle geometry in
+// screen DIPs. Zero selects defaults.
+type InteractionOptions struct {
+	ClickTolerance       float64 // Default 3 screen DIPs.
+	HandleHitRadius      float64 // Default 9 screen DIPs.
+	RotationHandleOffset float64 // Default 28 screen DIPs.
+	LassoMinSpacing      float64 // Default 1 screen DIP.
+}
+
+func (o InteractionOptions) withDefaults() (InteractionOptions, error) {
+	if o.ClickTolerance == 0 {
+		o.ClickTolerance = 3
+	}
+	if o.HandleHitRadius == 0 {
+		o.HandleHitRadius = 9
+	}
+	if o.RotationHandleOffset == 0 {
+		o.RotationHandleOffset = 28
+	}
+	if o.LassoMinSpacing == 0 {
+		o.LassoMinSpacing = 1
+	}
+	if !finite(o.ClickTolerance) || o.ClickTolerance <= 0 || !finite(o.HandleHitRadius) || o.HandleHitRadius <= 0 ||
+		!finite(o.RotationHandleOffset) || o.RotationHandleOffset <= 0 || !finite(o.LassoMinSpacing) || o.LassoMinSpacing <= 0 {
+		return InteractionOptions{}, ErrInvalid
+	}
+	return o, nil
+}
+
 type EditorOptions struct {
 	History        HistoryOptions
 	Model          ModelOptions
+	Eraser         EraserOptions
+	Viewport       ViewportOptions
+	Interaction    InteractionOptions
 	FingerDrawing  bool
 	EraserRadius   float64
 	EraserBehavior EraserBehavior
@@ -108,6 +186,9 @@ type Editor struct {
 	radius           float64
 	selection        map[StrokeID]bool
 	builder          *StrokeBuilder
+	lastModelStats   ModelStats
+	lastPointer      PointerInput
+	hasLastPointer   bool
 	gesture          *editorGesture
 	cursor           Vec
 	cursorValid      bool
@@ -125,6 +206,21 @@ func NewEditor(snapshot Snapshot, options EditorOptions) (*Editor, error) {
 	if options.EraserBehavior > SpeedEraser {
 		return nil, ErrInvalid
 	}
+	eraserOpts, err := options.Eraser.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	options.Eraser = eraserOpts
+	viewportOpts, err := options.Viewport.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	options.Viewport = viewportOpts
+	interactionOpts, err := options.Interaction.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	options.Interaction = interactionOpts
 	if _, err := NewStrokeBuilder(DefaultPen(), options.Model); err != nil {
 		return nil, err
 	}
@@ -187,7 +283,72 @@ func (e *Editor) Viewport() Viewport             { return e.view }
 func (e *Editor) FingerDrawing() bool            { return e.options.FingerDrawing }
 func (e *Editor) EraserRadius() float64          { return e.radius }
 func (e *Editor) EraserBehavior() EraserBehavior { return e.options.EraserBehavior }
+func (e *Editor) EraserOptions() EraserOptions   { return e.options.Eraser }
+func (e *Editor) ViewportOptions() ViewportOptions { return e.options.Viewport }
+func (e *Editor) InteractionOptions() InteractionOptions { return e.options.Interaction }
+func (e *Editor) HistoryOptions() HistoryOptions { return e.doc.HistoryOptions() }
 func (e *Editor) ActiveBuilder() *StrokeBuilder  { return e.builder }
+
+// ModelStats returns the active stroke builder's stats, or the most recently
+// finished stroke's stats if no stroke is currently active.
+func (e *Editor) ModelStats() ModelStats {
+	if e.builder != nil {
+		return e.builder.Stats()
+	}
+	return e.lastModelStats
+}
+
+// LastPointer returns the most recently accepted PointerInput event.
+func (e *Editor) LastPointer() (PointerInput, bool) { return e.lastPointer, e.hasLastPointer }
+
+// SetEraserOptions updates speed-eraser response parameters for future gestures.
+func (e *Editor) SetEraserOptions(o EraserOptions) error {
+	next, err := o.withDefaults()
+	if err != nil {
+		return err
+	}
+	if next != e.options.Eraser {
+		e.options.Eraser = next
+		e.emit(Update{State: true})
+	}
+	return nil
+}
+
+// SetViewportOptions updates zoom bounds and fit margin.
+func (e *Editor) SetViewportOptions(o ViewportOptions) error {
+	next, err := o.withDefaults()
+	if err != nil {
+		return err
+	}
+	if next != e.options.Viewport {
+		e.options.Viewport = next
+		e.emit(Update{State: true})
+	}
+	return nil
+}
+
+// SetInteractionOptions updates hit-testing tolerances and handle geometry.
+func (e *Editor) SetInteractionOptions(o InteractionOptions) error {
+	next, err := o.withDefaults()
+	if err != nil {
+		return err
+	}
+	if next != e.options.Interaction {
+		e.options.Interaction = next
+		e.emit(Update{Overlay: true, State: true})
+	}
+	return nil
+}
+
+// SetHistoryOptions updates document history retention targets and trims excess.
+func (e *Editor) SetHistoryOptions(o HistoryOptions) error {
+	if err := e.doc.SetHistoryOptions(o); err != nil {
+		return err
+	}
+	e.options.History = e.doc.HistoryOptions()
+	e.emit(Update{State: true})
+	return nil
+}
 func (e *Editor) ActiveBrush() Brush {
 	if e.builder != nil {
 		return e.builder.brush
@@ -354,7 +515,8 @@ func (e *Editor) Pan(delta Vec) error {
 	return e.SetViewport(v)
 }
 func (e *Editor) Zoom(anchor Vec, factor float64) error {
-	v, err := e.view.ZoomAt(anchor, factor, .1, 8)
+	vo := e.options.Viewport
+	v, err := e.view.ZoomAt(anchor, factor, vo.MinScale, vo.MaxScale)
 	if err != nil {
 		return err
 	}
@@ -375,7 +537,8 @@ func (e *Editor) Fit(size Vec) error {
 	for s := range e.doc.Strokes() {
 		bounds = bounds.Union(s.Bounds())
 	}
-	v, err := FitViewport(bounds, size, 32, .1, 8)
+	vo := e.options.Viewport
+	v, err := FitViewport(bounds, size, vo.FitMargin, vo.MinScale, vo.MaxScale)
 	if err != nil {
 		return err
 	}
@@ -414,7 +577,7 @@ func (e *Editor) SelectionHandles() ([5]Vec, bool) {
 		return [5]Vec{}, false
 	}
 	a, z := e.view.WorldToScreen(r.Min), e.view.WorldToScreen(r.Max)
-	return [5]Vec{a, {z.X, a.Y}, z, {a.X, z.Y}, {(a.X + z.X) / 2, a.Y - 28}}, true
+	return [5]Vec{a, {z.X, a.Y}, z, {a.X, z.Y}, {(a.X + z.X) / 2, a.Y - e.options.Interaction.RotationHandleOffset}}, true
 }
 func (e *Editor) Cancel() {
 	g := e.gesture
@@ -445,6 +608,8 @@ func (e *Editor) Pointer(in PointerInput) error {
 	}
 	e.cursor = in.Sample.Position
 	e.cursorValid = true
+	e.lastPointer = in
+	e.hasLastPointer = true
 	if in.Kind == Press {
 		return e.press(in)
 	}
@@ -494,6 +659,7 @@ func (e *Editor) Pointer(in PointerInput) error {
 			if err != nil {
 				return err
 			}
+			e.lastModelStats = e.builder.Stats()
 			e.builder = nil
 			e.gesture = nil
 			_, err = e.doc.Append(stroke)
@@ -513,7 +679,7 @@ func (e *Editor) Pointer(in PointerInput) error {
 		}
 	} else {
 		g.last = p
-		if g.kind == LassoTool && (len(g.lasso) == 0 || p.Sub(g.lasso[len(g.lasso)-1]).Length()*g.view.Scale >= 1) {
+		if g.kind == LassoTool && (len(g.lasso) == 0 || p.Sub(g.lasso[len(g.lasso)-1]).Length()*g.view.Scale >= e.options.Interaction.LassoMinSpacing) {
 			g.lasso = append(g.lasso, p)
 		}
 		e.emit(Update{Overlay: true})
@@ -539,11 +705,12 @@ func (e *Editor) Pointer(in PointerInput) error {
 				clickDistance += g.lasso[i].Sub(g.lasso[i-1]).Length() * g.view.Scale
 			}
 		}
-		if clickDistance < 3 {
-			candidates := e.doc.Query(Rectangle(p, p).Expand(3 / g.view.Scale))
+		clickTol := e.options.Interaction.ClickTolerance
+		if clickDistance < clickTol {
+			candidates := e.doc.Query(Rectangle(p, p).Expand(clickTol / g.view.Scale))
 			for i := len(candidates) - 1; i >= 0; i-- {
 				var hit bool
-				hit, err = HitStroke(candidates[i], p, 3/g.view.Scale)
+				hit, err = HitStroke(candidates[i], p, clickTol/g.view.Scale)
 				if hit {
 					ids = []StrokeID{candidates[i].ID()}
 					break
@@ -625,7 +792,7 @@ func (e *Editor) press(in PointerInput) error {
 	if !in.Shift && len(e.selection) > 0 {
 		if handles, ok := e.SelectionHandles(); ok {
 			for i, h := range handles {
-				if h.Sub(in.Sample.Position).Length() <= 9 {
+				if h.Sub(in.Sample.Position).Length() <= e.options.Interaction.HandleHitRadius {
 					g.transform = 2
 					if i == 4 {
 						g.transform = 3
@@ -671,10 +838,9 @@ func (e *Editor) updateEraserRadius(g *editorGesture, p Vec, timeMS float64) {
 	dt := timeMS - g.lastInputTime
 	distance := p.Sub(g.last).Length()
 	speed := distance * 1000 / dt
-	ratio := clamp(speed/1200, 0, 1)
-	// The speed tool stays precise at a slow stroke and grows to 2.5x at a
-	// fast sweep, matching the useful Fixed/Speed choice without hidden timers.
-	g.radius = g.baseRadius * (.5 + 2*ratio)
+	eo := e.options.Eraser
+	ratio := clamp(speed/eo.RefSpeed, 0, 1)
+	g.radius = g.baseRadius * lerp(eo.MinScale, eo.MaxScale, ratio)
 	g.lastInputTime = timeMS
 }
 

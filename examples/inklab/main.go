@@ -14,9 +14,9 @@ func main() {
 	}
 	mygo.App.SetName("Myinkgo Ink Lab")
 	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
-			Title: "Myinkgo Ink Lab — MyGo", Width: 1360, Height: 900,
-			MinWidth: 960, MinHeight: 680, Content: ui.View(a.view),
+		a.window = mygo.NewWindow(mygo.WindowOptions{
+			Title: "Myinkgo Ink Lab — MyGo", Width: 1440, Height: 940,
+			MinWidth: 1020, MinHeight: 720, Content: ui.View(a.view),
 		})
 	})
 	if err := mygo.App.Run(); err != nil {

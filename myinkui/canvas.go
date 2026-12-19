@@ -23,12 +23,27 @@ func Canvas(editor *ink.Editor, attrs ...style.Attr) ui.Element {
 func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr) ui.Element {
 	r := newRenderer(editor, options)
 	normalizer := newPointerInput(options.Clock)
+	zoomSensitivity := options.ScrollZoomSensitivity
+	if zoomSensitivity <= 0 || !validNumber(zoomSensitivity) {
+		zoomSensitivity = 0.002
+	}
+	if zoomSensitivity < 0.0005 {
+		zoomSensitivity = 0.0005
+	} else if zoomSensitivity > 0.01 {
+		zoomSensitivity = 0.01
+	}
 	if r.renderMode == RenderCombined {
 		// Combined mode has one retained paint element; its first frame must
 		// include the current document just like the separated path.
 		r.update(ink.Update{Dry: true, Wet: true, Viewport: true, Reset: true})
 	}
 	alive, space, releasing := true, false, false
+	onTouchSeen := false
+	downTouches := make(map[uint64]ink.Vec)
+	activeTouch := uint64(0)
+	touchDrawing := false
+	endScrollPending := false
+	endScrollDX, endScrollDY := 0.0, 0.0
 	report := options.OnError
 	if report == nil {
 		report = func(err error) { log.Printf("myinkui: %v", err) }
@@ -41,6 +56,8 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 	}
 	cancel := func() {
 		space, releasing = false, false
+		touchDrawing, endScrollPending = false, false
+		clear(downTouches)
 		normalizer.reset()
 		editor.Cancel()
 	}
@@ -103,10 +120,30 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			releasing = false
 		}
 	})
+	dispatch := func(in ink.PointerInput, native bool, delta float64) {
+		if options.Stats != nil && in.Kind != ink.Cancel {
+			options.Stats.PointerSamples++
+		}
+		if err := editor.Pointer(in); err != nil {
+			report(err)
+		} else if options.OnSample != nil && in.Kind != ink.Cancel {
+			options.OnSample(SampleInfo{Input: in, NativeClock: native, DeltaMS: delta})
+		}
+		if !editor.Active() {
+			normalizer.reset()
+		}
+	}
 	root.OnPointer(func(ev ui.PointerEvent) {
 		if !alive {
 			return
 		}
+		// On Windows/Linux/Web, OnTouch delivers exact per-finger samples while
+		// TouchGesture separately synthesizes tap clicks and scroll pans. Avoid
+		// duplicating those synthetic touch pointer events once OnTouch is active.
+		if onTouchSeen && ev.Pointer == ui.PointerTouch {
+			return
+		}
+		endScrollPending = false
 		if releasing && ev.Kind == ui.PointerMove {
 			return
 		}
@@ -124,18 +161,98 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 		if !deliver {
 			return
 		}
-		if options.Stats != nil && in.Kind != ink.Cancel {
-			options.Stats.PointerSamples++
+		dispatch(in, normalizer.lastNative, normalizer.lastDelta)
+	}).OnTouch(func(ev ui.Touch) {
+		if !alive {
+			return
 		}
-		if err = editor.Pointer(in); err != nil {
-			report(err)
+		onTouchSeen = true
+		pos := ink.Vec{X: float64(ev.X), Y: float64(ev.Y)}
+		if !pos.Valid() {
+			report(ink.ErrInvalid)
+			return
 		}
-		if !editor.Active() {
-			normalizer.reset()
+		canDraw := editor.FingerDrawing() && !space && editor.Tool() != ink.PanTool
+		switch ev.Phase {
+		case ui.TouchBegan:
+			_, already := downTouches[ev.ID]
+			downTouches[ev.ID] = pos
+			endScrollPending = false
+			if len(downTouches) >= 2 && touchDrawing {
+				// Second finger landed: yield to two-finger pinch/pan.
+				touchDrawing = false
+				normalizer.reset()
+				editor.Cancel()
+				return
+			}
+			if !already && len(downTouches) == 1 && canDraw {
+				activeTouch = ev.ID
+				touchDrawing = true
+				pev := ui.PointerEvent{Kind: ui.PointerPress, Pointer: ui.PointerTouch, Button: 0, X: ev.X, Y: ev.Y, Pressure: ev.Pressure}
+				if in, deliver, err := normalizer.normalize(pev, false); err != nil {
+					report(err)
+					touchDrawing = false
+				} else if deliver {
+					dispatch(in, normalizer.lastNative, normalizer.lastDelta)
+				}
+			}
+		case ui.TouchMoved:
+			if _, ok := downTouches[ev.ID]; !ok {
+				return
+			}
+			downTouches[ev.ID] = pos
+			if !touchDrawing || ev.ID != activeTouch {
+				return
+			}
+			if !canDraw {
+				touchDrawing = false
+				normalizer.reset()
+				editor.Cancel()
+				return
+			}
+			pev := ui.PointerEvent{Kind: ui.PointerMove, Pointer: ui.PointerTouch, Button: 0, X: ev.X, Y: ev.Y, Pressure: ev.Pressure}
+			if in, deliver, err := normalizer.normalize(pev, false); err != nil {
+				report(err)
+			} else if deliver {
+				dispatch(in, normalizer.lastNative, normalizer.lastDelta)
+			}
+		case ui.TouchEnded, ui.TouchCanceled:
+			prev, ok := downTouches[ev.ID]
+			delete(downTouches, ev.ID)
+			if !touchDrawing || ev.ID != activeTouch {
+				return
+			}
+			touchDrawing = false
+			if ev.Phase == ui.TouchCanceled {
+				normalizer.reset()
+				editor.Cancel()
+				return
+			}
+			if ok && (prev.X != pos.X || prev.Y != pos.Y) {
+				endScrollPending = true
+				endScrollDX = prev.X - pos.X
+				endScrollDY = prev.Y - pos.Y
+			}
+			pev := ui.PointerEvent{Kind: ui.PointerRelease, Pointer: ui.PointerTouch, Button: 0, X: ev.X, Y: ev.Y, Pressure: 0}
+			if in, deliver, err := normalizer.normalize(pev, false); err != nil {
+				report(err)
+			} else if deliver {
+				dispatch(in, normalizer.lastNative, normalizer.lastDelta)
+			}
 		}
 	}).OnScroll(func(ev ui.ScrollEvent) bool {
 		if !alive {
 			return false
+		}
+		if touchDrawing {
+			// Single-finger drag is drawing ink; swallow TouchGesture's scroll.
+			return true
+		}
+		if endScrollPending {
+			endScrollPending = false
+			if math.Abs(float64(ev.DX)-endScrollDX) < 0.01 && math.Abs(float64(ev.DY)-endScrollDY) < 0.01 {
+				return true
+			}
 		}
 		anchor := ink.Vec{X: float64(ev.X), Y: float64(ev.Y)}
 		delta := ink.Vec{X: float64(ev.DX), Y: float64(ev.DY)}
@@ -145,7 +262,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 		}
 		var err error
 		if ev.Mods&(ui.Ctrl|ui.Cmd) != 0 {
-			err = editor.Zoom(anchor, math.Exp(-delta.Y*.002))
+			err = editor.Zoom(anchor, math.Exp(-delta.Y*zoomSensitivity))
 		} else {
 			err = editor.Pan(ink.Vec{X: -delta.X, Y: -delta.Y})
 		}

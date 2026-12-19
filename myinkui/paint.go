@@ -20,7 +20,7 @@ func brushColor(b ink.Brush, opaque bool) style.Color {
 // to float32 happens after world clipping and subtraction of the tile origin.
 func (r *renderer) appendGeometry(count int, at func(int) ink.Point, clip ink.Rect) bool {
 	nonempty := false
-	r.geometry.Range(count, at, clip, .2/r.density, func(vertices []ink.Vec) {
+	r.geometry.Range(count, at, clip, r.tessTolerance/r.density, func(vertices []ink.Vec) {
 		if len(vertices) < 3 {
 			return
 		}
@@ -39,7 +39,7 @@ func (r *renderer) appendGeometry(count int, at func(int) ink.Point, clip ink.Re
 }
 
 func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
-	clip := tileRect(key.cell, key.density)
+	clip := r.tileRect(key.cell, key.density)
 	strokes := r.editor.ViewQuery(clip)
 	if len(strokes) == 0 {
 		t.canvas = nil
@@ -71,7 +71,7 @@ func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
 			}
 		}
 	})
-	t.bytes = canvasBytes(r.density) + masks*maskBytes(r.density)
+	t.bytes = r.canvasBytes(r.density) + masks*r.maskBytes(r.density)
 	t.dirty = false
 	t.builtAt = p.Now()
 	r.stats.DryTileBuilds++
@@ -87,21 +87,22 @@ func (r *renderer) paintTile(p *ui.Painter, box ui.Rect, c ink.Cell, canvas *ui.
 	view := r.editor.Viewport()
 	scale := float64(p.Scale())
 	x := func(cell int64) float32 {
-		return float32(math.Round((float64(box.X)+view.Translation.X+float64(cell)*tileDIP*view.Scale)*scale) / scale)
+		return float32(math.Round((float64(box.X)+view.Translation.X+float64(cell)*r.tileDIP*view.Scale)*scale) / scale)
 	}
 	y := func(cell int64) float32 {
-		return float32(math.Round((float64(box.Y)+view.Translation.Y+float64(cell)*tileDIP*view.Scale)*scale) / scale)
+		return float32(math.Round((float64(box.Y)+view.Translation.Y+float64(cell)*r.tileDIP*view.Scale)*scale) / scale)
 	}
 	x0, y0, x1, y1 := x(c.X), y(c.Y), x(c.X+1), y(c.Y+1)
-	interior := float32(tileDIP * r.density)
-	p.ImageRegion(canvas.Bitmap(), ui.Rect{X: tileGutter, Y: tileGutter, W: interior, H: interior}, ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, ui.ImageOptions{Tint: style.RGBA(255, 255, 255, float32(alpha)/255)})
+	interior := float32(r.tileDIP * r.density)
+	g := float32(r.tileGutter)
+	p.ImageRegion(canvas.Bitmap(), ui.Rect{X: g, Y: g, W: interior, H: interior}, ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, ui.ImageOptions{Tint: style.RGBA(255, 255, 255, float32(alpha)/255)})
 }
 
 func (r *renderer) dryPaint(p *ui.Painter, box ui.Rect) {
 	if r.disposed {
 		return
 	}
-	r.setDensity(densityBucket(float64(p.Scale()) * r.editor.Viewport().Scale))
+	r.setDensity(r.densityBucket(float64(p.Scale()) * r.editor.Viewport().Scale))
 	r.frame++
 	for _, t := range r.dry {
 		t.visible = false
@@ -121,7 +122,7 @@ func (r *renderer) dryPaint(p *ui.Painter, box ui.Rect) {
 					t = &dryTile{dirty: true, generation: 1}
 					r.dry[key] = t
 				}
-				t.visible = interiorRect(c).Intersects(world)
+				t.visible = r.interiorRect(c).Intersects(world)
 				t.used = r.frame
 				// MyGo may repaint a frame after its path atlas makes room. Scenes
 				// built during that attempt must be reconstructed on the same epoch;
@@ -145,7 +146,7 @@ func (r *renderer) wetSpanIDs(c ink.Cell, t *wetTile, visit func(int)) {
 		visit(id)
 	}
 	for _, id := range r.overflow {
-		if !r.spans[id].bounds.Intersects(tileRect(c, r.density)) {
+		if !r.spans[id].bounds.Intersects(r.tileRect(c, r.density)) {
 			continue
 		}
 		present := false
@@ -170,7 +171,7 @@ func (r *renderer) constantLine(count int, at func(int) ink.Point, clip ink.Rect
 		return 0, false
 	}
 	radius := at(0).Radius
-	if radius <= 0 || radius > tileDIP/2 {
+	if radius <= 0 || radius > r.tileDIP/2 {
 		return 0, false
 	}
 	for i := 1; i < count; i++ {
@@ -236,11 +237,11 @@ func (r *renderer) sealedRaster(p *ui.Painter, c ink.Cell, t *wetTile, id int) s
 	}
 	painted := false
 	cv.Draw(p, func(cp *ui.Painter) {
-		painted = r.drawWetRange(cp, span.last-span.first+1, at, tileRect(c, r.density), r.editor.ActiveBrush())
+		painted = r.drawWetRange(cp, span.last-span.first+1, at, r.tileRect(c, r.density), r.editor.ActiveBrush())
 	})
-	bytes := canvasBytes(r.density)
+	bytes := r.canvasBytes(r.density)
 	if painted {
-		bytes += maskBytes(r.density)
+		bytes += r.maskBytes(r.density)
 	}
 	image = spanRaster{canvas: cv, bytes: bytes, builtAt: p.Now()}
 	t.rasters[id] = image
@@ -255,7 +256,7 @@ func (r *renderer) predictionTouches(c ink.Cell) bool {
 	if !r.predictionOverflow {
 		return false
 	}
-	clip := tileRect(c, r.density)
+	clip := r.tileRect(c, r.density)
 	for i := 1; i < len(r.prediction); i++ {
 		if segmentTouches(r.prediction[i-1], r.prediction[i], clip) {
 			return true
@@ -271,7 +272,7 @@ func (r *renderer) drawWet(p *ui.Painter, c ink.Cell, t *wetTile) {
 	r.wetSpanIDs(c, t, func(id int) {
 		hasInk = true
 		s := r.spans[id]
-		if s.last-s.first == spanSegments {
+		if s.last-s.first == r.spanSegments {
 			r.sealedRaster(p, c, t, id)
 		}
 	})
@@ -288,14 +289,14 @@ func (r *renderer) drawWet(p *ui.Painter, c ink.Cell, t *wetTile) {
 		t.canvas = r.newCanvas()
 	}
 	masks := int64(0)
-	n := float32(tilePixels(r.density))
+	n := float32(r.tilePixels(r.density))
 	full := ui.Rect{W: n, H: n}
-	clip := tileRect(c, r.density)
+	clip := r.tileRect(c, r.density)
 	brush := r.editor.ActiveBrush()
 	t.canvas.Draw(p, func(cp *ui.Painter) {
 		r.wetSpanIDs(c, t, func(id int) {
 			s := r.spans[id]
-			if s.last-s.first == spanSegments {
+			if s.last-s.first == r.spanSegments {
 				image := t.rasters[id]
 				cp.ImageRegion(image.canvas.Bitmap(), full, full)
 			} else {
@@ -309,7 +310,7 @@ func (r *renderer) drawWet(p *ui.Painter, c ink.Cell, t *wetTile) {
 			masks++
 		}
 	})
-	t.bytes = canvasBytes(r.density) + masks*maskBytes(r.density)
+	t.bytes = r.canvasBytes(r.density) + masks*r.maskBytes(r.density)
 	t.dirty = false
 	t.builtAt = p.Now()
 	r.stats.WetTileBuilds++
@@ -319,7 +320,7 @@ func (r *renderer) wetPaint(p *ui.Painter, box ui.Rect) {
 	if r.disposed {
 		return
 	}
-	r.setDensity(densityBucket(float64(p.Scale()) * r.editor.Viewport().Scale))
+	r.setDensity(r.densityBucket(float64(p.Scale()) * r.editor.Viewport().Scale))
 	// Construction may occur after a gesture has already started. Normal input
 	// invokes update; this initial synchronization performs no canvas drawing.
 	if r.builder != r.editor.ActiveBuilder() {
@@ -346,14 +347,14 @@ func (r *renderer) wetPaint(p *ui.Painter, box ui.Rect) {
 				if t == nil {
 					possible := r.predictionTouches(c)
 					for _, id := range r.overflow {
-						possible = possible || r.spans[id].bounds.Intersects(tileRect(c, r.density))
+						possible = possible || r.spans[id].bounds.Intersects(r.tileRect(c, r.density))
 					}
 					if !possible {
 						continue
 					}
 					t = r.wetCell(c)
 				}
-				t.visible = interiorRect(c).Intersects(world)
+				t.visible = r.interiorRect(c).Intersects(world)
 				t.used = r.frame
 				if t.dirty || t.canvas != nil && t.builtAt.Equal(p.Now()) {
 					r.drawWet(p, c, t)

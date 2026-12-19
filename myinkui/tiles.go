@@ -68,6 +68,11 @@ type renderer struct {
 	stats                *Stats
 	renderMode           RenderMode
 	dryTarget, wetTarget int64
+	tileDIP              float64
+	tileGutter           int
+	spanSegments         int
+	maxDensity           float64
+	tessTolerance        float64
 	dry                  map[tileKey]*dryTile
 	dryGeometry          map[uint64]*dryGeometry
 	wet                  map[ink.Cell]*wetTile
@@ -102,7 +107,33 @@ func newRenderer(editor *ink.Editor, options Options) *renderer {
 	if mode > RenderCombined {
 		mode = RenderWetDrySeparated
 	}
+	tdip := options.TileDIP
+	if tdip <= 0 || !validNumber(tdip) {
+		tdip = tileDIP
+	}
+	tdip = min(2048, max(32, tdip))
+	gutter := options.TileGutter
+	if gutter == 0 {
+		gutter = tileGutter
+	}
+	gutter = min(16, max(0, gutter))
+	spans := options.SpanSegments
+	if spans <= 0 {
+		spans = spanSegments
+	}
+	spans = min(256, max(8, spans))
+	maxD := options.MaxDensity
+	if maxD <= 0 || !validNumber(maxD) {
+		maxD = 4
+	}
+	maxD = min(8, max(1, maxD))
+	tol := options.TessellationTolerance
+	if tol <= 0 || !validNumber(tol) {
+		tol = .2
+	}
+	tol = min(2, max(.05, tol))
 	return &renderer{editor: editor, stats: stats, renderMode: mode, dryTarget: dry, wetTarget: wet,
+		tileDIP: tdip, tileGutter: gutter, spanSegments: spans, maxDensity: maxD, tessTolerance: tol,
 		dry: make(map[tileKey]*dryTile), dryGeometry: make(map[uint64]*dryGeometry), wet: make(map[ink.Cell]*wetTile), density: 1,
 		predictionCells: make(map[ink.Cell]struct{})}
 }
@@ -110,6 +141,29 @@ func newRenderer(editor *ink.Editor, options Options) *renderer {
 // A bucket never undersamples until the 1024-pixel interior cap. One raster
 // pixel is the minimum: this also keeps coordinates and gutters bounded at
 // unusually small public-core viewport scales.
+func (r *renderer) densityBucket(scale float64) float64 {
+	return min(r.maxDensity, max(1.0/r.tileDIP, math.Exp2(math.Ceil(math.Log2(scale)))))
+}
+func (r *renderer) tilePixels(density float64) int {
+	return int(r.tileDIP*density) + 2*r.tileGutter
+}
+func (r *renderer) canvasBytes(density float64) int64 {
+	n := int64(r.tilePixels(density))
+	return 4 * n * n
+}
+func (r *renderer) maskBytes(density float64) int64 {
+	n := int64(r.tilePixels(density))
+	return n * n
+}
+func (r *renderer) tileRect(cell ink.Cell, density float64) ink.Rect {
+	a := ink.Vec{X: float64(cell.X) * r.tileDIP, Y: float64(cell.Y) * r.tileDIP}
+	return ink.Rect{Min: a, Max: a.Add(ink.Vec{X: r.tileDIP, Y: r.tileDIP})}.Expand(float64(r.tileGutter) / density)
+}
+func (r *renderer) interiorRect(c ink.Cell) ink.Rect {
+	a := ink.Vec{X: float64(c.X) * r.tileDIP, Y: float64(c.Y) * r.tileDIP}
+	return ink.Rect{Min: a, Max: a.Add(ink.Vec{X: r.tileDIP, Y: r.tileDIP})}
+}
+
 func densityBucket(scale float64) float64 {
 	return min(4, max(1.0/256, math.Exp2(math.Ceil(math.Log2(scale)))))
 }
@@ -177,11 +231,11 @@ func (r *renderer) update(u ink.Update) {
 				for i := range s.PointCount() {
 					a, b := s.PointAt(max(0, i-1)), s.PointAt(i)
 					aa, bb := a, b
-					aa.Radius += tileGutter / r.density
-					bb.Radius += tileGutter / r.density
-					ok := ink.VisitSegmentCells(aa, bb, tileDIP, func(c ink.Cell) {
+					aa.Radius += float64(r.tileGutter) / r.density
+					bb.Radius += float64(r.tileGutter) / r.density
+					ok := ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
 						key := tileKey{c, r.density}
-						if t := r.dry[key]; t != nil && segmentTouches(a, b, tileRect(c, r.density)) {
+						if t := r.dry[key]; t != nil && segmentTouches(a, b, r.tileRect(c, r.density)) {
 							t.dirty = true
 							t.generation++
 						}
@@ -189,7 +243,7 @@ func (r *renderer) update(u ink.Update) {
 					if !ok {
 						// Exceptional giant radii/coordinates do not allocate a giant grid.
 						for key, t := range r.dry {
-							if segmentTouches(a, b, tileRect(key.cell, key.density)) {
+							if segmentTouches(a, b, r.tileRect(key.cell, key.density)) {
 								t.dirty = true
 								t.generation++
 							}
@@ -242,10 +296,10 @@ func (r *renderer) registerSegment(index int, a, b ink.Point) {
 	// Expand only the grid visitation radius. The final test uses the actual
 	// varying-radius segment and this density's padded tile rectangle.
 	aa, bb := a, b
-	aa.Radius += tileGutter / r.density
-	bb.Radius += tileGutter / r.density
-	ok := ink.VisitSegmentCells(aa, bb, tileDIP, func(c ink.Cell) {
-		if !segmentTouches(a, b, tileRect(c, r.density)) {
+	aa.Radius += float64(r.tileGutter) / r.density
+	bb.Radius += float64(r.tileGutter) / r.density
+	ok := ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
+		if !segmentTouches(a, b, r.tileRect(c, r.density)) {
 			return
 		}
 		t := r.wetCell(c)
@@ -260,7 +314,7 @@ func (r *renderer) registerSegment(index int, a, b ink.Point) {
 	}
 	if !ok {
 		for c, t := range r.wet {
-			if segmentTouches(a, b, tileRect(c, r.density)) {
+			if segmentTouches(a, b, r.tileRect(c, r.density)) {
 				t.dirty = true
 			}
 		}
@@ -278,9 +332,9 @@ func (r *renderer) syncWet() {
 	}
 	n := b.PointCount()
 	for i := r.processed; i < n; i++ {
-		id := max(0, (i-1)/spanSegments)
+		id := max(0, (i-1)/r.spanSegments)
 		if id == len(r.spans) {
-			r.spans = append(r.spans, wetSpan{first: id * spanSegments, last: i, bounds: ink.EmptyRect()})
+			r.spans = append(r.spans, wetSpan{first: id * r.spanSegments, last: i, bounds: ink.EmptyRect()})
 		}
 		r.spans[id].last = i
 		r.registerSegment(id, b.PointAt(max(0, i-1)), b.PointAt(i))
@@ -316,10 +370,10 @@ func (r *renderer) replacePrediction() {
 	for i := 1; i < len(r.prediction); i++ {
 		a, b := r.prediction[i-1], r.prediction[i]
 		aa, bb := a, b
-		aa.Radius += tileGutter / r.density
-		bb.Radius += tileGutter / r.density
-		if !ink.VisitSegmentCells(aa, bb, tileDIP, func(c ink.Cell) {
-			if !segmentTouches(a, b, tileRect(c, r.density)) {
+		aa.Radius += float64(r.tileGutter) / r.density
+		bb.Radius += float64(r.tileGutter) / r.density
+		if !ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
+			if !segmentTouches(a, b, r.tileRect(c, r.density)) {
 				return
 			}
 			r.predictionCells[c] = struct{}{}
@@ -369,7 +423,7 @@ func (r *renderer) visibleCells(p *ui.Painter, box ui.Rect) (ink.Cell, ink.Cell,
 	}
 	v := r.editor.Viewport()
 	world := ink.Rectangle(v.ScreenToWorld(ink.Vec{X: float64(x0 - box.X), Y: float64(y0 - box.Y)}), v.ScreenToWorld(ink.Vec{X: float64(x1 - box.X), Y: float64(y1 - box.Y)}))
-	a, b := ink.CellAt(world.Min, tileDIP), ink.CellAt(world.Max, tileDIP)
+	a, b := ink.CellAt(world.Min, r.tileDIP), ink.CellAt(world.Max, r.tileDIP)
 	return ink.Cell{X: a.X - 1, Y: a.Y - 1}, ink.Cell{X: b.X + 1, Y: b.Y + 1}, world, true
 }
 func interiorRect(c ink.Cell) ink.Rect {
@@ -379,7 +433,7 @@ func interiorRect(c ink.Cell) ink.Rect {
 
 func (r *renderer) newCanvas() *ui.Canvas {
 	r.stats.CanvasCreations++
-	n := tilePixels(r.density)
+	n := r.tilePixels(r.density)
 	return ui.NewCanvas(n, n)
 }
 
@@ -392,7 +446,7 @@ func (r *renderer) strokeGeometry(s *ink.Stroke) *dryGeometry {
 	}
 	if g == nil {
 		g = &dryGeometry{}
-		for span := range s.Spans() {
+		for span := range s.SpansWith(r.spanSegments) {
 			g.spans = append(g.spans, span)
 		}
 		r.dryGeometry[s.Revision()] = g
@@ -405,10 +459,10 @@ func (r *renderer) strokeGeometry(s *ink.Stroke) *dryGeometry {
 		for i := span.First; i <= span.Last; i++ {
 			a, b := s.PointAt(max(span.First, i-1)), s.PointAt(i)
 			aa, bb := a, b
-			aa.Radius += tileGutter / r.density
-			bb.Radius += tileGutter / r.density
-			if !ink.VisitSegmentCells(aa, bb, tileDIP, func(c ink.Cell) {
-				if !segmentTouches(a, b, tileRect(c, r.density)) {
+			aa.Radius += float64(r.tileGutter) / r.density
+			bb.Radius += float64(r.tileGutter) / r.density
+			if !ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
+				if !segmentTouches(a, b, r.tileRect(c, r.density)) {
 					return
 				}
 				ids := g.cells[c]

@@ -74,6 +74,38 @@ func (d *Document) HistoryStats() HistoryStats {
 	return HistoryStats{Actions: len(h.entries), UndoActions: h.cursor, RedoActions: len(h.entries) - h.cursor, Bytes: bytes, Overage: max(0, bytes-h.options.MaxBytes)}
 }
 
+func (d *Document) HistoryOptions() HistoryOptions { return d.history.options }
+
+// SetHistoryOptions updates retention targets and trims oldest actions above
+// the new limits while keeping at least the newest action.
+func (d *Document) SetHistoryOptions(o HistoryOptions) error {
+	if o.MaxActions < 0 || o.MaxBytes < 0 {
+		return ErrInvalid
+	}
+	if o.MaxActions == 0 {
+		o.MaxActions = 100
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 64 << 20
+	}
+	d.history.options = o
+	d.trimHistory()
+	return nil
+}
+
+func (d *Document) trimHistory() {
+	h := &d.history
+	for len(h.entries) > 1 && (len(h.entries) > h.options.MaxActions || d.HistoryStats().Bytes > h.options.MaxBytes) {
+		h.reference(h.entries[0], -1)
+		copy(h.entries, h.entries[1:])
+		h.entries[len(h.entries)-1] = historyEntry{}
+		h.entries = h.entries[:len(h.entries)-1]
+		if h.cursor > 0 {
+			h.cursor--
+		}
+	}
+}
+
 func (d *Document) record(e historyEntry) {
 	h := &d.history
 	for _, old := range h.entries[h.cursor:] {
@@ -84,13 +116,7 @@ func (d *Document) record(e historyEntry) {
 	h.entries = append(h.entries, e)
 	h.reference(e, 1)
 	h.cursor++
-	for len(h.entries) > 1 && (len(h.entries) > h.options.MaxActions || d.HistoryStats().Bytes > h.options.MaxBytes) {
-		h.reference(h.entries[0], -1)
-		copy(h.entries, h.entries[1:])
-		h.entries[len(h.entries)-1] = historyEntry{}
-		h.entries = h.entries[:len(h.entries)-1]
-		h.cursor--
-	}
+	d.trimHistory()
 }
 
 func (d *Document) CanUndo() bool { return d.history.cursor > 0 }

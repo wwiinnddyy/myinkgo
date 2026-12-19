@@ -14,64 +14,72 @@ import (
 	"github.com/wwiinnddyy/myinkgo/myinkui"
 )
 
-type cacheLimits struct{ Dry, Wet int64 }
-
-type modelField struct {
-	key, label, format string
-	lo, hi, step       float64
-	get                func(ink.ModelOptions) float64
-	set                func(*ink.ModelOptions, float64)
-}
-
-type modelControl struct {
-	modelField
-	value *ui.Signal[float64]
-}
-
-var modelFields = [...]modelField{
-	{"wobble-slow", "低速抖动滤波", "%.1f ms", .5, 40, .5,
-		func(m ink.ModelOptions) float64 { return m.WobbleSlowMS }, func(m *ink.ModelOptions, v float64) { m.WobbleSlowMS = v }},
-	{"wobble-fast", "高速抖动滤波", "%.1f ms", .5, 20, .5,
-		func(m ink.ModelOptions) float64 { return m.WobbleFastMS }, func(m *ink.ModelOptions, v float64) { m.WobbleFastMS = v }},
-	{"spring-slow", "低速弹簧响应", "%.1f ms", .5, 40, .5,
-		func(m ink.ModelOptions) float64 { return m.SpringSlowMS }, func(m *ink.ModelOptions, v float64) { m.SpringSlowMS = v }},
-	{"spring-fast", "高速弹簧响应", "%.1f ms", .5, 20, .5,
-		func(m ink.ModelOptions) float64 { return m.SpringFastMS }, func(m *ink.ModelOptions, v float64) { m.SpringFastMS = v }},
-	{"adaptive-speed", "速度自适应阈值", "%.0f DIP/s", 50, 1500, 25,
-		func(m ink.ModelOptions) float64 { return m.AdaptiveSpeed }, func(m *ink.ModelOptions, v float64) { m.AdaptiveSpeed = v }},
-	{"sample-rate", "模型采样率", "%.0f Hz", 60, 960, 30,
-		func(m ink.ModelOptions) float64 { return m.SampleRate }, func(m *ink.ModelOptions, v float64) { m.SampleRate = v }},
-	{"missing-response", "无压感宽度响应", "%.0f ms", 1, 100, 1,
-		func(m ink.ModelOptions) float64 { return m.MissingPressureResponseMS }, func(m *ink.ModelOptions, v float64) { m.MissingPressureResponseMS = v }},
-}
-
 type labApp struct {
-	editor                                          *ink.Editor
-	canvas                                          ui.Element
-	liveStats                                       *myinkui.Stats
-	state                                           *ui.Signal[ink.EditorState]
-	tab                                             *ui.Signal[int]
-	limits                                          *ui.Signal[cacheLimits]
-	stats                                           *ui.Signal[myinkui.Stats]
-	status                                          *ui.Signal[string]
-	errorText                                       *ui.Signal[string]
-	notice                                          *ui.Signal[string]
-	colorHex                                        *ui.Signal[string]
-	width, opacity, minimumPressure, gamma          *ui.Signal[float64]
-	nibAngle, nibAspect, eraser                     *ui.Signal[float64]
-	dryMiB, wetMiB                                  *ui.Signal[float64]
-	smoothing, constantFallback, retainRaw, fingers *ui.Signal[bool]
-	tip                                             *ui.Signal[ink.TipKind]
-	eraserBehavior                                  *ui.Signal[ink.EraserBehavior]
-	renderMode                                      *ui.Signal[myinkui.RenderMode]
-	model                                           []modelControl
-}
+	editor    *ink.Editor
+	window    *mygo.Window
+	canvas    ui.Element
+	liveStats *myinkui.Stats
 
-func defaultModelOptions() ink.ModelOptions {
-	return ink.ModelOptions{
-		WobbleSlowMS: 12, WobbleFastMS: 2, SpringSlowMS: 12, SpringFastMS: 6,
-		AdaptiveSpeed: 300, SampleRate: 240, MissingPressureResponseMS: 24,
-	}
+	// Global UI state
+	state        *ui.Signal[ink.EditorState]
+	tab          *ui.Signal[int]
+	dark         *ui.Signal[bool]
+	paper        *ui.Signal[paperMode]
+	status       *ui.Signal[string]
+	errorText    *ui.Signal[string]
+	notice       *ui.Signal[string]
+	filePath     *ui.Signal[string]
+	configText   *ui.Signal[string]
+	importOpen   *ui.Signal[bool]
+	benchHistory *ui.Signal[benchLog]
+
+	// Live telemetry
+	sampleInfo   *ui.Signal[myinkui.SampleInfo]
+	hasSample    *ui.Signal[bool]
+	stats        *ui.Signal[myinkui.Stats]
+	modelStats   *ui.Signal[ink.ModelStats]
+	historyStats *ui.Signal[ink.HistoryStats]
+
+	// Brush & nib & tilt/twist dynamics
+	colorHex                                          *ui.Signal[string]
+	width, opacity, minimumPressure, gamma            *ui.Signal[float64]
+	nibAngle, nibAspect, tiltWidthGain                *ui.Signal[float64]
+	tiltAffectsAngle, twistAffectsAngle               *ui.Signal[bool]
+	smoothing, constantFallback, fingers              *ui.Signal[bool]
+	tip                                               *ui.Signal[ink.TipKind]
+	eraser                                            *ui.Signal[float64]
+	eraserBehavior                                    *ui.Signal[ink.EraserBehavior]
+	eraserCtrls                                    []floatControl[ink.EraserOptions]
+
+	// Model & prediction
+	modelCtrls     []floatControl[ink.ModelOptions]
+	retainRaw         *ui.Signal[bool]
+	disablePrediction *ui.Signal[bool]
+
+	// Render config & controls
+	renderCfg      *ui.Signal[renderConfig]
+	renderMode     *ui.Signal[myinkui.RenderMode]
+	tileDIP        *ui.Signal[float64]
+	dryMiB, wetMiB *ui.Signal[float64]
+	renderCtrls []floatControl[renderConfig]
+
+	// Benchmark generator settings
+	benchCount  *ui.Signal[float64]
+	benchPoints *ui.Signal[float64]
+	benchMix    *ui.Signal[int]
+
+	// Document / Viewport / Interaction / History / Selection / Codec
+	viewportCtrls    []floatControl[ink.ViewportOptions]
+	interactionCtrls []floatControl[ink.InteractionOptions]
+	histMaxActions      *ui.Signal[float64]
+	histMaxMiB          *ui.Signal[float64]
+	txDX, txDY          *ui.Signal[float64]
+	txScale, txRotDeg   *ui.Signal[float64]
+	decMaxBytesMiB      *ui.Signal[float64]
+	decMaxStrokes       *ui.Signal[float64]
+	decMaxPoints        *ui.Signal[float64]
+	decMaxPerStroke     *ui.Signal[float64]
+	decMaxRecordMiB     *ui.Signal[float64]
 }
 
 func newLabApp() (*labApp, error) {
@@ -80,17 +88,68 @@ func newLabApp() (*labApp, error) {
 	if err != nil {
 		return nil, err
 	}
+	rc := defaultRenderConfig()
+	dc := defaultDecodeConfig()
 	a := &labApp{
-		editor: e, state: ui.NewSignal(e.State()), tab: ui.NewSignal(0),
-		limits: ui.NewSignal(cacheLimits{64 << 20, 16 << 20}), stats: ui.NewSignal(myinkui.Stats{}),
-		status: ui.NewSignal(""), errorText: ui.NewSignal(""), notice: ui.NewSignal("参数立即用于后续笔迹；现有笔迹不会被重塑。"), colorHex: ui.NewSignal(""),
-		width: ui.NewSignal(e.Brush().Width), opacity: ui.NewSignal(float64(e.Brush().Color.A)), minimumPressure: ui.NewSignal(e.Brush().MinFraction), gamma: ui.NewSignal(e.Brush().Gamma),
-		nibAngle: ui.NewSignal(float64(0)), nibAspect: ui.NewSignal(float64(1)), eraser: ui.NewSignal(e.EraserRadius()), dryMiB: ui.NewSignal(float64(64)), wetMiB: ui.NewSignal(float64(16)),
-		smoothing: ui.NewSignal(true), constantFallback: ui.NewSignal(false), retainRaw: ui.NewSignal(false), fingers: ui.NewSignal(true),
-		tip: ui.NewSignal(ink.RoundTip), eraserBehavior: ui.NewSignal(ink.FixedEraser), renderMode: ui.NewSignal(myinkui.RenderWetDrySeparated),
-	}
-	for _, field := range modelFields {
-		a.model = append(a.model, modelControl{modelField: field, value: ui.NewSignal(field.get(model))})
+		editor:              e,
+		state:               ui.NewSignal(e.State()),
+		tab:                 ui.NewSignal(0),
+		dark:                ui.NewSignal(false),
+		paper:               ui.NewSignal(paperPlain),
+		status:              ui.NewSignal(""),
+		errorText:           ui.NewSignal(""),
+		notice:              ui.NewSignal("参数立即用于后续笔迹；现有笔迹不会被重塑。渲染与缓存参数应用时重建视图，保留文档与撤销记录。"),
+		filePath:            ui.NewSignal(""),
+		configText:          ui.NewSignal(""),
+		importOpen:          ui.NewSignal(false),
+		benchHistory:        ui.NewSignal(benchLog{}),
+		sampleInfo:          ui.NewSignal(myinkui.SampleInfo{}),
+		hasSample:           ui.NewSignal(false),
+		stats:               ui.NewSignal(myinkui.Stats{}),
+		modelStats:          ui.NewSignal(ink.ModelStats{}),
+		historyStats:        ui.NewSignal(e.Document().HistoryStats()),
+		colorHex:            ui.NewSignal(""),
+		width:               ui.NewSignal(e.Brush().Width),
+		opacity:             ui.NewSignal(float64(e.Brush().Color.A)),
+		minimumPressure:     ui.NewSignal(e.Brush().MinFraction),
+		gamma:               ui.NewSignal(e.Brush().Gamma),
+		nibAngle:            ui.NewSignal(float64(0)),
+		nibAspect:           ui.NewSignal(float64(1)),
+		tiltWidthGain:       ui.NewSignal(float64(0)),
+		tiltAffectsAngle:    ui.NewSignal(false),
+		twistAffectsAngle:   ui.NewSignal(false),
+		smoothing:           ui.NewSignal(true),
+		constantFallback:    ui.NewSignal(false),
+		fingers:             ui.NewSignal(true),
+		tip:                 ui.NewSignal(ink.RoundTip),
+		eraser:              ui.NewSignal(e.EraserRadius()),
+		eraserBehavior:      ui.NewSignal(ink.FixedEraser),
+		eraserCtrls:      newControls(eraserFields, e.EraserOptions()),
+		modelCtrls:       newControls(modelFields, model),
+		retainRaw:           ui.NewSignal(false),
+		disablePrediction:   ui.NewSignal(false),
+		renderCfg:           ui.NewSignal(rc),
+		renderMode:          ui.NewSignal(rc.Mode),
+		tileDIP:             ui.NewSignal(rc.TileDIP),
+		dryMiB:              ui.NewSignal(float64(rc.DryBytes >> 20)),
+		wetMiB:              ui.NewSignal(float64(rc.WetBytes >> 20)),
+		renderCtrls:      newControls(renderFields, rc),
+		benchCount:          ui.NewSignal(float64(1000)),
+		benchPoints:         ui.NewSignal(float64(24)),
+		benchMix:            ui.NewSignal(1),
+		viewportCtrls:    newControls(viewportFields, e.ViewportOptions()),
+		interactionCtrls: newControls(interactionFields, e.InteractionOptions()),
+		histMaxActions:      ui.NewSignal(float64(e.HistoryOptions().MaxActions)),
+		histMaxMiB:          ui.NewSignal(float64(e.HistoryOptions().MaxBytes >> 20)),
+		txDX:                ui.NewSignal(float64(0)),
+		txDY:                ui.NewSignal(float64(0)),
+		txScale:             ui.NewSignal(float64(1)),
+		txRotDeg:            ui.NewSignal(float64(0)),
+		decMaxBytesMiB:      ui.NewSignal(dc.MaxBytesMiB),
+		decMaxStrokes:       ui.NewSignal(dc.MaxStrokes),
+		decMaxPoints:        ui.NewSignal(dc.MaxPoints),
+		decMaxPerStroke:     ui.NewSignal(dc.MaxPointsPerStroke),
+		decMaxRecordMiB:     ui.NewSignal(dc.MaxRecordMiB),
 	}
 	a.refresh()
 	return a, nil
@@ -107,17 +166,38 @@ func (a *labApp) refresh() {
 	a.tip.Set(b.Tip)
 	a.nibAngle.Set(b.NibAngle)
 	a.nibAspect.Set(effectiveNibAspect(b))
+	a.tiltWidthGain.Set(b.TiltWidthGain)
+	a.tiltAffectsAngle.Set(b.TiltAffectsAngle)
+	a.twistAffectsAngle.Set(b.TwistAffectsAngle)
 	a.colorHex.Set(fmt.Sprintf("#%02X%02X%02X", b.Color.R, b.Color.G, b.Color.B))
 	a.smoothing.Set(b.Smoothing == ink.SmoothingNatural)
 	a.constantFallback.Set(b.MissingPressure == ink.ConstantPressure)
 	a.eraser.Set(a.editor.EraserRadius())
 	a.eraserBehavior.Set(a.editor.EraserBehavior())
 	a.fingers.Set(a.editor.FingerDrawing())
+	eo := a.editor.EraserOptions()
+	for _, c := range a.eraserCtrls {
+		c.value.Set(c.get(eo))
+	}
 	m := a.editor.ModelOptions()
 	a.retainRaw.Set(m.RetainRaw)
-	for _, control := range a.model {
-		control.value.Set(control.get(m))
+	a.disablePrediction.Set(m.DisablePrediction)
+	for _, c := range a.modelCtrls {
+		c.value.Set(c.get(m))
 	}
+	vo := a.editor.ViewportOptions()
+	for _, c := range a.viewportCtrls {
+		c.value.Set(c.get(vo))
+	}
+	io := a.editor.InteractionOptions()
+	for _, c := range a.interactionCtrls {
+		c.value.Set(c.get(io))
+	}
+	ho := a.editor.HistoryOptions()
+	a.histMaxActions.Set(float64(ho.MaxActions))
+	a.histMaxMiB.Set(float64(ho.MaxBytes >> 20))
+	a.historyStats.Set(a.editor.Document().HistoryStats())
+	a.modelStats.Set(a.editor.ModelStats())
 	a.status.Set(fmt.Sprintf("%d 笔墨迹 · %d 项选中 · %.0f%%", a.editor.Document().Len(), state.SelectionCount, state.Viewport.Scale*100))
 }
 
@@ -136,11 +216,20 @@ func (a *labApp) report(err error) {
 	}
 }
 
+func (a *labApp) onSample(info myinkui.SampleInfo) {
+	a.sampleInfo.Set(info)
+	a.hasSample.Set(true)
+	a.modelStats.Set(a.editor.ModelStats())
+}
+
 func (a *labApp) applyBrush() {
 	b := a.editor.Brush()
 	b.Width, b.MinFraction, b.Gamma = a.width.Peek(), a.minimumPressure.Peek(), a.gamma.Peek()
 	b.Color.A = uint8(math.Round(a.opacity.Peek()))
 	b.Tip, b.NibAngle, b.NibAspect = a.tip.Peek(), a.nibAngle.Peek(), a.nibAspect.Peek()
+	b.TiltWidthGain = a.tiltWidthGain.Peek()
+	b.TiltAffectsAngle = a.tiltAffectsAngle.Peek()
+	b.TwistAffectsAngle = a.twistAffectsAngle.Peek()
 	b.Smoothing = ink.SmoothingOff
 	if a.smoothing.Peek() {
 		b.Smoothing = ink.SmoothingNatural
@@ -152,13 +241,72 @@ func (a *labApp) applyBrush() {
 	a.report(a.editor.SetBrush(b))
 }
 
+func (a *labApp) applyEraserOptions() {
+	o := a.editor.EraserOptions()
+	for _, c := range a.eraserCtrls {
+		c.set(&o, c.value.Peek())
+	}
+	a.report(a.editor.SetEraserOptions(o))
+}
+
 func (a *labApp) applyModel() {
 	m := a.editor.ModelOptions()
-	for _, control := range a.model {
-		control.set(&m, control.value.Peek())
+	for _, c := range a.modelCtrls {
+		c.set(&m, c.value.Peek())
 	}
 	m.RetainRaw = a.retainRaw.Peek()
+	m.DisablePrediction = a.disablePrediction.Peek()
 	a.report(a.editor.SetModelOptions(m))
+}
+
+func (a *labApp) applyViewportOptions() {
+	o := a.editor.ViewportOptions()
+	for _, c := range a.viewportCtrls {
+		c.set(&o, c.value.Peek())
+	}
+	a.report(a.editor.SetViewportOptions(o))
+}
+
+func (a *labApp) applyInteractionOptions() {
+	o := a.editor.InteractionOptions()
+	for _, c := range a.interactionCtrls {
+		c.set(&o, c.value.Peek())
+	}
+	a.report(a.editor.SetInteractionOptions(o))
+}
+
+func (a *labApp) applyHistoryOptions() {
+	o := ink.HistoryOptions{
+		MaxActions: int(math.Round(a.histMaxActions.Peek())),
+		MaxBytes:   int64(math.Round(a.histMaxMiB.Peek())) << 20,
+	}
+	if err := a.editor.SetHistoryOptions(o); err != nil {
+		a.report(err)
+		return
+	}
+	a.historyStats.Set(a.editor.Document().HistoryStats())
+	a.notice.Set("历史保留目标已更新；超出新上限的旧动作已按需裁剪。")
+	a.report(nil)
+}
+
+func (a *labApp) applyTransform() {
+	if a.editor.State().SelectionCount == 0 {
+		a.report(fmt.Errorf("请先选中至少一笔墨迹"))
+		return
+	}
+	bounds := a.editor.SelectionBounds()
+	t := ink.Transform{
+		Pivot:       bounds.Center(),
+		Translation: ink.Vec{X: a.txDX.Peek(), Y: a.txDY.Peek()},
+		Scale:       a.txScale.Peek(),
+		Rotation:    a.txRotDeg.Peek() * math.Pi / 180,
+	}
+	if _, err := a.editor.TransformSelection(t); err != nil {
+		a.report(err)
+		return
+	}
+	a.notice.Set("已对选中墨迹执行数值变换（可撤销）。")
+	a.report(nil)
 }
 
 func (a *labApp) applyColor() {
@@ -190,6 +338,13 @@ func (a *labApp) useBrushPreset(preset int) {
 		brush.Smoothing = ink.SmoothingOff
 	case 4:
 		brush, tool = ink.DefaultHighlighter(), ink.HighlighterTool
+	case 5: // tilt + twist calligraphy brush
+		brush.Width, brush.MinFraction, brush.Gamma = 16, .2, .9
+		brush.Tip, brush.NibAngle, brush.NibAspect = ink.ChiselTip, 30, .18
+		brush.TiltWidthGain = 1.2
+		brush.TiltAffectsAngle = true
+		brush.TwistAffectsAngle = true
+		brush.Color = ink.Color{R: 20, G: 24, B: 38, A: 235}
 	default:
 		return
 	}
@@ -217,6 +372,7 @@ func (a *labApp) setEraserRadius(radius float64) {
 func (a *labApp) preset(level int) {
 	m := defaultModelOptions()
 	m.RetainRaw = a.editor.ModelOptions().RetainRaw
+	m.DisablePrediction = a.editor.ModelOptions().DisablePrediction
 	switch level {
 	case 0:
 		m.WobbleSlowMS, m.WobbleFastMS, m.SpringSlowMS, m.SpringFastMS = 5, 1, 6, 3
@@ -232,20 +388,46 @@ func (a *labApp) preset(level int) {
 	a.report(a.editor.SetBrush(b))
 }
 
-func (a *labApp) applyCaches() {
+func (a *labApp) applyRender() {
 	a.editor.Cancel()
+	rc := a.renderCfg.Peek()
+	rc.Mode = a.renderMode.Peek()
+	rc.DryBytes = int64(math.Round(a.dryMiB.Peek())) << 20
+	rc.WetBytes = int64(math.Round(a.wetMiB.Peek())) << 20
+	rc.TileDIP = a.tileDIP.Peek()
+	for _, c := range a.renderCtrls {
+		c.set(&rc, c.value.Peek())
+	}
 	a.stats.Set(myinkui.Stats{})
-	a.limits.Set(cacheLimits{int64(a.dryMiB.Peek()) << 20, int64(a.wetMiB.Peek()) << 20})
-	a.notice.Set("缓存目标已应用；文档、选择与撤销记录保持不变。")
+	a.renderCfg.Set(rc)
+	a.notice.Set(fmt.Sprintf("渲染配置已应用：Tile %.0f DIP · Gutter %d px · Span %d · 密度上限 %.0f× · 文档与撤销保持不变。",
+		rc.TileDIP, rc.TileGutter, rc.SpanSegments, rc.MaxDensity))
+	a.report(nil)
 }
 
 func (a *labApp) setRenderMode(mode myinkui.RenderMode) {
 	if mode == a.renderMode.Peek() {
 		return
 	}
-	a.editor.Cancel()
 	a.renderMode.Set(mode)
+	a.applyRender()
 	a.notice.Set("渲染模式已切换；分离模式保留湿/干两层，合并模式用于整帧重绘对照。")
+}
+
+func (a *labApp) setTileDIP(size float64) {
+	if size == a.tileDIP.Peek() {
+		return
+	}
+	a.tileDIP.Set(size)
+	a.applyRender()
+}
+
+func (a *labApp) readStats() {
+	if a.liveStats != nil {
+		a.stats.Set(*a.liveStats)
+	}
+	a.modelStats.Set(a.editor.ModelStats())
+	a.historyStats.Set(a.editor.Document().HistoryStats())
 }
 
 func (a *labApp) resetSettings() {
@@ -269,34 +451,224 @@ func (a *labApp) resetSettings() {
 		a.report(err)
 		return
 	}
+	if err := a.editor.SetEraserOptions(ink.EraserOptions{}); err != nil {
+		a.report(err)
+		return
+	}
+	if err := a.editor.SetViewportOptions(ink.ViewportOptions{}); err != nil {
+		a.report(err)
+		return
+	}
+	if err := a.editor.SetInteractionOptions(ink.InteractionOptions{}); err != nil {
+		a.report(err)
+		return
+	}
+	if err := a.editor.SetHistoryOptions(ink.HistoryOptions{}); err != nil {
+		a.report(err)
+		return
+	}
 	a.editor.SetFingerDrawing(true)
-	a.renderMode.Set(myinkui.RenderWetDrySeparated)
-	a.dryMiB.Set(64)
-	a.wetMiB.Set(16)
-	a.applyCaches()
-	a.notice.Set("默认参数已恢复；试写内容与撤销记录保留。")
+	rc := defaultRenderConfig()
+	a.renderMode.Set(rc.Mode)
+	a.tileDIP.Set(rc.TileDIP)
+	a.dryMiB.Set(float64(rc.DryBytes >> 20))
+	a.wetMiB.Set(float64(rc.WetBytes >> 20))
+	for _, c := range a.renderCtrls {
+		c.value.Set(c.get(rc))
+	}
+	a.applyRender()
+	a.notice.Set("全部默认参数已恢复；试写内容与撤销记录保留。")
 	a.report(nil)
 }
 
+func (a *labApp) currentConfig() labConfig {
+	return labConfig{
+		Tool:           a.editor.Tool(),
+		Brush:          a.editor.Brush(),
+		Model:          a.editor.ModelOptions(),
+		EraserRadius:   a.editor.EraserRadius(),
+		EraserBehavior: a.editor.EraserBehavior(),
+		Eraser:         a.editor.EraserOptions(),
+		Viewport:       a.editor.ViewportOptions(),
+		Interaction:    a.editor.InteractionOptions(),
+		History:        a.editor.HistoryOptions(),
+		FingerDrawing:  a.editor.FingerDrawing(),
+		Render:         a.renderCfg.Peek(),
+	}
+}
+
 func (a *labApp) copySettings() {
-	config := struct {
-		Tool           ink.Tool           `json:"tool"`
-		Brush          ink.Brush          `json:"brush"`
-		Model          ink.ModelOptions   `json:"model"`
-		EraserRadius   float64            `json:"eraser_radius_dip"`
-		EraserBehavior ink.EraserBehavior `json:"eraser_behavior"`
-		FingerDrawing  bool               `json:"finger_drawing"`
-		RenderMode     myinkui.RenderMode `json:"render_mode"`
-		CacheTargets   cacheLimits        `json:"cache_target_bytes"`
-	}{a.editor.Tool(), a.editor.Brush(), a.editor.ModelOptions(), a.editor.EraserRadius(), a.editor.EraserBehavior(), a.editor.FingerDrawing(), a.renderMode.Peek(), a.limits.Peek()}
-	data, err := json.MarshalIndent(config, "", "  ")
+	data, err := json.MarshalIndent(a.currentConfig(), "", "  ")
 	if err == nil {
 		err = mygo.Clipboard.Write(transfer.TextData(string(data)))
 	}
 	a.report(err)
 	if err == nil {
-		a.notice.Set("当前画笔、笔锋、模型、橡皮、输入与渲染参数已复制为 JSON。")
+		a.notice.Set("当前完整参数（画笔/倾斜/模型/橡皮/渲染/视口/交互/历史）已复制为 JSON。")
 	}
+}
+
+func (a *labApp) applyConfigJSON(raw string) error {
+	var cfg labConfig
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &cfg); err != nil {
+		return fmt.Errorf("JSON 解析失败：%w", err)
+	}
+	if err := a.editor.SetBrush(cfg.Brush); err != nil {
+		return err
+	}
+	if err := a.editor.SetTool(cfg.Tool); err != nil {
+		return err
+	}
+	if err := a.editor.SetModelOptions(cfg.Model); err != nil {
+		return err
+	}
+	if cfg.EraserRadius > 0 {
+		if err := a.editor.SetEraserRadius(cfg.EraserRadius); err != nil {
+			return err
+		}
+	}
+	if err := a.editor.SetEraserBehavior(cfg.EraserBehavior); err != nil {
+		return err
+	}
+	if err := a.editor.SetEraserOptions(cfg.Eraser); err != nil {
+		return err
+	}
+	if err := a.editor.SetViewportOptions(cfg.Viewport); err != nil {
+		return err
+	}
+	if err := a.editor.SetInteractionOptions(cfg.Interaction); err != nil {
+		return err
+	}
+	if err := a.editor.SetHistoryOptions(cfg.History); err != nil {
+		return err
+	}
+	a.editor.SetFingerDrawing(cfg.FingerDrawing)
+	rc := defaultRenderConfig()
+	if cfg.Render.TileDIP > 0 || cfg.Render.DryBytes > 0 || cfg.Render.WetBytes > 0 || cfg.Render.SpanSegments > 0 {
+		if cfg.Render.Mode <= myinkui.RenderCombined {
+			rc.Mode = cfg.Render.Mode
+		}
+		if cfg.Render.DryBytes > 0 {
+			rc.DryBytes = cfg.Render.DryBytes
+		}
+		if cfg.Render.WetBytes > 0 {
+			rc.WetBytes = cfg.Render.WetBytes
+		}
+		if cfg.Render.TileDIP > 0 {
+			rc.TileDIP = cfg.Render.TileDIP
+		}
+		if cfg.Render.TileGutter > 0 {
+			rc.TileGutter = cfg.Render.TileGutter
+		}
+		if cfg.Render.SpanSegments > 0 {
+			rc.SpanSegments = cfg.Render.SpanSegments
+		}
+		if cfg.Render.MaxDensity > 0 {
+			rc.MaxDensity = cfg.Render.MaxDensity
+		}
+		if cfg.Render.TessellationTolerance > 0 {
+			rc.TessellationTolerance = cfg.Render.TessellationTolerance
+		}
+		if cfg.Render.ScrollZoomSensitivity > 0 {
+			rc.ScrollZoomSensitivity = cfg.Render.ScrollZoomSensitivity
+		}
+	}
+	if cfg.RenderMode != nil {
+		rc.Mode = *cfg.RenderMode
+	}
+	if cfg.CacheTargets != nil {
+		if cfg.CacheTargets.Dry > 0 {
+			rc.DryBytes = cfg.CacheTargets.Dry
+		}
+		if cfg.CacheTargets.Wet > 0 {
+			rc.WetBytes = cfg.CacheTargets.Wet
+		}
+	}
+	a.renderMode.Set(rc.Mode)
+	a.tileDIP.Set(rc.TileDIP)
+	a.dryMiB.Set(float64(rc.DryBytes >> 20))
+	a.wetMiB.Set(float64(rc.WetBytes >> 20))
+	for _, c := range a.renderCtrls {
+		c.value.Set(c.get(rc))
+	}
+	a.renderCfg.Set(rc)
+	a.stats.Set(myinkui.Stats{})
+	a.refresh()
+	a.notice.Set("已导入 JSON 配置并应用到编辑器与渲染器。")
+	a.report(nil)
+	return nil
+}
+
+func (a *labApp) importFromClipboard() {
+	raw := mygo.Clipboard.ReadText()
+	if strings.TrimSpace(raw) == "" {
+		a.report(fmt.Errorf("剪贴板为空，请先复制参数 JSON"))
+		return
+	}
+	a.report(a.applyConfigJSON(raw))
+}
+
+func (a *labApp) decodeOptions() ink.DecodeOptions {
+	return decodeConfig{
+		MaxBytesMiB:        a.decMaxBytesMiB.Peek(),
+		MaxStrokes:         a.decMaxStrokes.Peek(),
+		MaxPoints:          a.decMaxPoints.Peek(),
+		MaxPointsPerStroke: a.decMaxPerStroke.Peek(),
+		MaxRecordMiB:       a.decMaxRecordMiB.Peek(),
+	}.toOptions()
+}
+
+var labInkFilters = []mygo.FileFilter{{Name: "Myinkgo ink", Extensions: []string{"myink"}}}
+
+func (a *labApp) saveFile() {
+	a.editor.Cancel()
+	path := strings.TrimSpace(a.filePath.Peek())
+	if path == "" {
+		var err error
+		path, err = mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: a.window, Title: "保存墨迹", Filters: labInkFilters})
+		if err != nil {
+			a.report(err)
+			return
+		}
+		if path == "" {
+			return
+		}
+	}
+	if err := saveInk(path, a.editor.Snapshot()); err != nil {
+		a.report(err)
+		return
+	}
+	a.filePath.Set(path)
+	a.editor.MarkSaved()
+	a.notice.Set("已保存 .myink 文件：" + path)
+	a.report(nil)
+}
+
+func (a *labApp) openFile() {
+	a.editor.Cancel()
+	path := strings.TrimSpace(a.filePath.Peek())
+	if path == "" {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.window, Title: "打开墨迹", Filters: labInkFilters})
+		if err != nil {
+			a.report(err)
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		path = paths[0]
+	}
+	snap, err := loadInk(path, a.decodeOptions())
+	if err == nil {
+		err = a.editor.Load(snap)
+	}
+	if err != nil {
+		a.report(err)
+		return
+	}
+	a.filePath.Set(path)
+	a.notice.Set(fmt.Sprintf("已加载 .myink 文件：%d 笔墨迹。", a.editor.Document().Len()))
+	a.report(nil)
 }
 
 func (a *labApp) undo()            { _, err := a.editor.Undo(); a.report(err) }

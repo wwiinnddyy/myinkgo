@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -21,7 +23,7 @@ func newInkLabTester(t *testing.T) (*labApp, *ui.Tester) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tester := ui.NewTester(a.view, 1360, 900)
+	tester := ui.NewTester(a.view, 1440, 940)
 	t.Cleanup(func() {
 		if got := tester.Untracked(); len(got) != 0 {
 			t.Errorf("untracked reads: %v", got)
@@ -37,7 +39,8 @@ func newInkLabTester(t *testing.T) (*labApp, *ui.Tester) {
 func clickLab(t *testing.T, tester *ui.Tester, label string) {
 	t.Helper()
 	if err := tester.Click(label); err != nil {
-		t.Fatalf("click %q: %v", label, err)
+		r, ok := tester.Find(label)
+		t.Fatalf("click %q (found=%v rect=%+v): %v", label, ok, r, err)
 	}
 }
 
@@ -66,6 +69,9 @@ func TestInkLabTouchDrawingDefaultAndPanToggle(t *testing.T) {
 	tester.UsePointer(ui.PointerMouse, 0)
 	if a.editor.Document().Len() != 1 {
 		t.Fatalf("touch drag wrote %d strokes, want 1", a.editor.Document().Len())
+	}
+	if !a.hasSample.Peek() {
+		t.Fatal("sample telemetry HUD did not receive pointer sample")
 	}
 
 	clickLab(t, tester, "允许手指画墨迹")
@@ -103,7 +109,7 @@ func labBytes(t *testing.T, a *labApp) []byte {
 	return data.Bytes()
 }
 
-func TestInkLabBrushChangesOnlyFutureInk(t *testing.T) {
+func TestInkLabBrushChangesOnlyFutureInkAndTiltPreset(t *testing.T) {
 	a, tester := newInkLabTester(t)
 	labStroke(t, tester)
 	original := a.editor.Snapshot().StrokeAt(0)
@@ -128,6 +134,11 @@ func TestInkLabBrushChangesOnlyFutureInk(t *testing.T) {
 	if second.Brush().Width != 80 || second.Brush().Color.A != 255 || second.Brush().Kind != ink.Highlighter {
 		t.Fatalf("new stroke brush=%+v", second.Brush())
 	}
+	clickLab(t, tester, "倾斜书法")
+	tiltBrush := a.editor.Brush()
+	if !tiltBrush.TiltAffectsAngle || !tiltBrush.TwistAffectsAngle || tiltBrush.TiltWidthGain <= 0 {
+		t.Fatalf("tilt preset did not enable dynamics: %+v", tiltBrush)
+	}
 	clickLab(t, tester, "清空")
 	clickLab(t, tester, "撤销")
 	if a.editor.Document().Len() != 2 {
@@ -135,14 +146,18 @@ func TestInkLabBrushChangesOnlyFutureInk(t *testing.T) {
 	}
 }
 
-func TestInkLabModelControlsAndRawRetention(t *testing.T) {
+func TestInkLabModelControlsPredictionAndRawRetention(t *testing.T) {
 	a, tester := newInkLabTester(t)
 	labStroke(t, tester)
 	before := labBytes(t, a)
-	clickLab(t, tester, "平滑")
+	clickLab(t, tester, "模型")
 	labKey(t, tester, "调节低速抖动滤波", ui.KeyEnd)
 	if got := a.editor.ModelOptions().WobbleSlowMS; got != 40 {
 		t.Fatalf("wobble=%v", got)
+	}
+	labKey(t, tester, "关闭追赶预测尾部", ui.KeySpace)
+	if !a.editor.ModelOptions().DisablePrediction {
+		t.Fatal("prediction disable toggle not applied")
 	}
 	labKey(t, tester, "保留原始输入样本", ui.KeySpace)
 	if !a.editor.ModelOptions().RetainRaw {
@@ -157,13 +172,13 @@ func TestInkLabModelControlsAndRawRetention(t *testing.T) {
 	}
 }
 
-func TestInkLabPresetsNibsErasersAndRenderModesAreDistinct(t *testing.T) {
+func TestInkLabPresetsRenderModesAndTileSize(t *testing.T) {
 	a, tester := newInkLabTester(t)
 	for preset, want := range []struct {
 		tip  ink.TipKind
 		kind ink.BrushKind
 	}{
-		{ink.RoundTip, ink.Pen}, {ink.RoundTip, ink.Pen}, {ink.ChiselTip, ink.Pen}, {ink.MarkerTip, ink.Pen}, {ink.RoundTip, ink.Highlighter},
+		{ink.RoundTip, ink.Pen}, {ink.RoundTip, ink.Pen}, {ink.ChiselTip, ink.Pen}, {ink.MarkerTip, ink.Pen}, {ink.RoundTip, ink.Highlighter}, {ink.ChiselTip, ink.Pen},
 	} {
 		a.useBrushPreset(preset)
 		brush := a.editor.Brush()
@@ -172,27 +187,15 @@ func TestInkLabPresetsNibsErasersAndRenderModesAreDistinct(t *testing.T) {
 		}
 		labStroke(t, tester)
 	}
-	if a.editor.Document().Len() != 5 || a.editor.Snapshot().StrokeAt(2).Brush().NibAspect != .14 {
+	if a.editor.Document().Len() != 6 || a.editor.Snapshot().StrokeAt(2).Brush().NibAspect != .14 {
 		t.Fatal("presets did not produce distinct persistent strokes")
 	}
-	bytesBeforeSwitch := labBytes(t, a)
-	clickLab(t, tester, "书法斜锋")
-	labKey(t, tester, "调节斜锋角度", ui.KeyEnd)
-	if a.editor.Brush().NibAngle != 180 || !bytes.Equal(bytesBeforeSwitch, labBytes(t, a)) {
-		t.Fatal("nib tuning changed saved strokes")
-	}
-	clickLab(t, tester, "速度橡皮")
-	if a.editor.EraserBehavior() != ink.SpeedEraser {
-		t.Fatal("speed eraser mode not selected")
-	}
-	clickLab(t, tester, "固定橡皮")
-	if a.editor.EraserBehavior() != ink.FixedEraser {
-		t.Fatal("fixed eraser mode not restored")
-	}
-	clickLab(t, tester, "画笔")
-	labStroke(t, tester)
-	document := labBytes(t, a)
 	clickLab(t, tester, "渲染")
+	clickLab(t, tester, "512")
+	if a.renderCfg.Peek().TileDIP != 512 {
+		t.Fatalf("tile size=%v, want 512", a.renderCfg.Peek().TileDIP)
+	}
+	document := labBytes(t, a)
 	clickLab(t, tester, "合并重绘")
 	if a.renderMode.Peek() != myinkui.RenderCombined || !bytes.Equal(document, labBytes(t, a)) {
 		t.Fatal("combined redraw changed content or was not applied")
@@ -207,7 +210,26 @@ func TestInkLabPresetsNibsErasersAndRenderModesAreDistinct(t *testing.T) {
 	}
 }
 
-func TestInkLabCacheApplyAndResetPreserveContentAndHistory(t *testing.T) {
+func TestInkLabBenchmarkGenerateAndRun(t *testing.T) {
+	a, tester := newInkLabTester(t)
+	clickLab(t, tester, "压测")
+	a.benchCount.Set(100)
+	a.benchPoints.Set(16)
+	clickLab(t, tester, "生成干笔迹")
+	if a.editor.Document().Len() != 100 {
+		t.Fatalf("generated %d strokes, want 100", a.editor.Document().Len())
+	}
+	clickLab(t, tester, "运行模拟压测")
+	log := a.benchHistory.Peek()
+	if log.Count != 1 || log.Items[0].DryStrokes != 100 || log.Items[0].Samples != 120 {
+		t.Fatalf("unexpected benchmark result: %+v", log)
+	}
+	if !strings.Contains(a.notice.Peek(), "压测完成") {
+		t.Fatalf("unexpected notice: %q", a.notice.Peek())
+	}
+}
+
+func TestInkLabCacheApplyResetAndConfigRoundTrip(t *testing.T) {
 	a, tester := newInkLabTester(t)
 	labStroke(t, tester)
 	before := labBytes(t, a)
@@ -219,32 +241,72 @@ func TestInkLabCacheApplyAndResetPreserveContentAndHistory(t *testing.T) {
 	clickLab(t, tester, "渲染")
 	labKey(t, tester, "调节干墨迹缓存目标", ui.KeyEnd)
 	labKey(t, tester, "调节湿墨迹缓存目标", ui.KeyEnd)
-	clickLab(t, tester, "应用缓存目标")
-	if a.limits.Peek() != (cacheLimits{128 << 20, 64 << 20}) {
-		t.Fatalf("cache targets=%+v", a.limits.Peek())
+	clickLab(t, tester, "应用渲染与缓存参数")
+	if rc := a.renderCfg.Peek(); rc.DryBytes != 256<<20 || rc.WetBytes != 128<<20 {
+		t.Fatalf("cache targets=%+v", rc)
 	}
 	if !bytes.Equal(before, labBytes(t, a)) || a.editor.State().SelectionCount != 1 {
 		t.Fatal("cache rebuild changed content or selection")
 	}
-	clickLab(t, tester, "读取统计")
-	if a.stats.Peek().DryTileBuilds == 0 {
-		t.Fatal("rebuilt ink produced no dry tiles")
+	clickLab(t, tester, "复制参数")
+	var cfg labConfig
+	raw := mygo.Clipboard.ReadText()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Render.DryBytes != 256<<20 {
+		t.Fatalf("copied render config mismatch: %+v", cfg.Render)
 	}
 	clickLab(t, tester, "恢复默认")
-	if !bytes.Equal(before, labBytes(t, a)) {
-		t.Fatal("reset settings erased ink")
+	if a.renderCfg.Peek().DryBytes != 64<<20 || !bytes.Equal(before, labBytes(t, a)) {
+		t.Fatal("reset settings failed or erased ink")
+	}
+	clickLab(t, tester, "导入剪贴板")
+	if a.renderCfg.Peek().DryBytes != 256<<20 {
+		t.Fatalf("clipboard import did not restore render config: %+v", a.renderCfg.Peek())
 	}
 	clickLab(t, tester, "撤销")
 	if a.editor.Document().Len() != 0 {
-		t.Fatal("cache/reset lost the original undo record")
+		t.Fatal("cache/reset/import lost the original undo record")
 	}
 	clickLab(t, tester, "重做")
 	if !bytes.Equal(before, labBytes(t, a)) {
-		t.Fatal("redo after cache/reset changed ink")
+		t.Fatal("redo after cache/reset/import changed ink")
 	}
 }
 
-func TestInkLabInvalidColorAndConfigCopy(t *testing.T) {
+func TestInkLabDocumentFileAndTransform(t *testing.T) {
+	a, tester := newInkLabTester(t)
+	labStroke(t, tester)
+	stroke := a.editor.Snapshot().StrokeAt(0)
+	if err := a.editor.SetSelection([]ink.StrokeID{stroke.ID()}, false); err != nil {
+		t.Fatal(err)
+	}
+	origBounds := a.editor.SelectionBounds()
+	clickLab(t, tester, "文档")
+	a.txDX.Set(25)
+	clickLab(t, tester, "应用变换到选中")
+	if a.editor.SelectionBounds().Min.X <= origBounds.Min.X {
+		t.Fatal("numeric transform did not move selected stroke")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.myink")
+	a.filePath.Set(path)
+	clickLab(t, tester, "保存 .myink")
+	if a.errorText.Peek() != "" {
+		t.Fatalf("save failed: %s", a.errorText.Peek())
+	}
+	clickLab(t, tester, "清空")
+	if a.editor.Document().Len() != 0 {
+		t.Fatal("clear failed")
+	}
+	clickLab(t, tester, "打开 .myink")
+	if a.errorText.Peek() != "" || a.editor.Document().Len() != 1 {
+		t.Fatalf("open failed: len=%d err=%q", a.editor.Document().Len(), a.errorText.Peek())
+	}
+}
+
+func TestInkLabInvalidColor(t *testing.T) {
 	a, tester := newInkLabTester(t)
 	original := a.editor.Brush().Color
 	if err := tester.Focus("RGB 颜色"); err != nil {
@@ -267,17 +329,5 @@ func TestInkLabInvalidColorAndConfigCopy(t *testing.T) {
 	want := ink.Color{R: 37, G: 99, B: 235, A: original.A}
 	if a.editor.Brush().Color != want || a.errorText.Peek() != "" {
 		t.Fatalf("valid color=%+v error=%q", a.editor.Brush().Color, a.errorText.Peek())
-	}
-	clickLab(t, tester, "复制参数")
-	var config struct {
-		Brush  ink.Brush        `json:"brush"`
-		Model  ink.ModelOptions `json:"model"`
-		Caches cacheLimits      `json:"cache_target_bytes"`
-	}
-	if err := json.Unmarshal([]byte(mygo.Clipboard.ReadText()), &config); err != nil {
-		t.Fatal(err)
-	}
-	if config.Brush.Color != want || config.Model.SampleRate != a.editor.ModelOptions().SampleRate || config.Caches != a.limits.Peek() {
-		t.Fatalf("copied configuration does not describe active settings: %+v", config)
 	}
 }

@@ -12,12 +12,14 @@ import (
 // coalesced samples as ordinary chronological PointerEvents; none are resampled
 // here. The core alone maps element DIPs into document coordinates.
 type pointerInput struct {
-	clock   func() float64
-	active  bool
-	native  bool
-	last    float64
-	pointer ui.PointerType
-	button  int
+	clock      func() float64
+	active     bool
+	native     bool
+	last       float64
+	lastNative bool
+	lastDelta  float64
+	pointer    ui.PointerType
+	button     int
 }
 
 func newPointerInput(clock func() float64) pointerInput {
@@ -96,6 +98,11 @@ func (n *pointerInput) normalize(ev ui.PointerEvent, space bool) (ink.PointerInp
 	in.Sample.Time = stamp
 	if press {
 		n.active, n.native, n.pointer, n.button = true, native, ev.Pointer, ev.Button
+		n.lastNative, n.lastDelta = native, 0
+	} else if n.active {
+		n.lastNative, n.lastDelta = native, stamp-n.last
+	} else {
+		n.lastNative, n.lastDelta = ev.Time != 0, 0
 	}
 	if n.active {
 		n.last = stamp

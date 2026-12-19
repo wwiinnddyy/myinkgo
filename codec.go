@@ -28,9 +28,11 @@ const (
 	codecSampleBytes      = uint64(64)
 	codecPointBytes       = uint64(72)
 	codecExtensionBytes   = uint64(12)
-	codecRawExtension     = uint16(1)
-	codecNibExtension     = uint16(2)
-	codecMandatory        = uint16(1)
+	codecRawExtension      = uint16(1)
+	codecNibExtension      = uint16(2)
+	codecDynamicsExtension = uint16(3)
+	codecDynamicsSize      = uint64(18)
+	codecMandatory         = uint16(1)
 	codecDefaultBytes     = uint64(64 << 20)
 	codecDefaultStrokes   = uint64(100_000)
 	codecDefaultPoints    = uint64(1_000_000)
@@ -159,6 +161,25 @@ func Encode(w io.Writer, snapshot Snapshot) error {
 				return err
 			}
 		}
+		if s.brush.hasNonDefaultDynamics() {
+			var extension [12]byte
+			binary.LittleEndian.PutUint16(extension[:2], codecDynamicsExtension)
+			binary.LittleEndian.PutUint64(extension[4:12], codecDynamicsSize)
+			if _, err := out.Write(extension[:]); err != nil {
+				return err
+			}
+			var dyn [18]byte
+			codecPutFloat(dyn[0:8], s.brush.TiltWidthGain)
+			if s.brush.TiltAffectsAngle {
+				dyn[8] |= 1
+			}
+			if s.brush.TwistAffectsAngle {
+				dyn[8] |= 2
+			}
+			if _, err := out.Write(dyn[:]); err != nil {
+				return err
+			}
+		}
 		if len(s.raw) != 0 {
 			var extension [20]byte
 			binary.LittleEndian.PutUint16(extension[:2], codecRawExtension)
@@ -182,6 +203,9 @@ func codecRecordSize(s *Stroke) uint64 {
 	n := codecRecordBaseBytes + uint64(len(s.points))*codecPointBytes
 	if s.brush.hasNonDefaultNib() {
 		n += codecExtensionBytes + 17
+	}
+	if s.brush.hasNonDefaultDynamics() {
+		n += codecExtensionBytes + codecDynamicsSize
 	}
 	if len(s.raw) != 0 {
 		n += codecExtensionBytes + 8 + uint64(len(s.raw))*codecSampleBytes
@@ -368,6 +392,7 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 	var raw []Sample
 	rawSeen := false
 	nibSeen := false
+	dynSeen := false
 	for in.left != 0 {
 		var extension [12]byte
 		if err := in.read(extension[:]); err != nil {
@@ -391,6 +416,31 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 			brush.Tip = TipKind(nib[0])
 			brush.NibAngle = codecFloat(nib[1:9])
 			brush.NibAspect = codecFloat(nib[9:17])
+			if err := brush.Validate(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if tag == codecDynamicsExtension {
+			if dynSeen || size != codecDynamicsSize {
+				return nil, codecInvalid("duplicate or malformed dynamics extension")
+			}
+			dynSeen = true
+			var dyn [18]byte
+			if err := in.read(dyn[:]); err != nil {
+				return nil, err
+			}
+			if dyn[8]&^3 != 0 {
+				return nil, codecInvalid("invalid dynamics flags")
+			}
+			for _, b := range dyn[9:18] {
+				if b != 0 {
+					return nil, codecInvalid("dynamics reserved bytes are nonzero")
+				}
+			}
+			brush.TiltWidthGain = codecFloat(dyn[0:8])
+			brush.TiltAffectsAngle = dyn[8]&1 != 0
+			brush.TwistAffectsAngle = dyn[8]&2 != 0
 			if err := brush.Validate(); err != nil {
 				return nil, err
 			}

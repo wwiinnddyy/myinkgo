@@ -2,6 +2,8 @@
 // All view and rendering operations run on the owning MyGo UI thread.
 package myinkui
 
+import ink "github.com/wwiinnddyy/myinkgo"
+
 // RenderMode chooses separate wet/dry retained elements or one combined
 // redraw surface. Combined mode intentionally redraws all visible dry-tile
 // placements on each wet sample as a comparison with split-layer input work.
@@ -12,14 +14,29 @@ const (
 	RenderCombined
 )
 
-// Options controls arrival-time fallback, error reporting and cache targets.
-// Clock returns monotonic milliseconds; one clock basis is fixed per gesture.
-// Zero byte targets select 64 MiB dry and 16 MiB wet. Visible resources may
-// exceed a target; Stats reports the overage instead of dropping visible ink.
+// SampleInfo reports normalized pointer metadata delivered to the editor.
+type SampleInfo struct {
+	Input       ink.PointerInput
+	NativeClock bool
+	DeltaMS     float64
+}
+
+// Options controls arrival-time fallback, error reporting, cache targets,
+// tiling geometry, and live telemetry. Clock returns monotonic milliseconds;
+// one clock basis is fixed per gesture. Zero values select defaults.
+// Visible resources may exceed a target; Stats reports the overage instead of
+// dropping visible ink.
 type Options struct {
 	Clock                        func() float64
 	OnError                      func(error)
+	OnSample                     func(SampleInfo)
 	DryCacheBytes, WetCacheBytes int64
+	TileDIP                      float64 // Default 256 DIPs per tile interior (valid 32..2048).
+	TileGutter                   int     // Default 2 raster pixels per side (valid 0..16).
+	SpanSegments                 int     // Default 64 segments per wet/dry span (valid 8..256).
+	MaxDensity                   float64 // Default 4x bucket cap (valid 1..8).
+	TessellationTolerance        float64 // Default 0.2 raster pixels (valid 0.05..2).
+	ScrollZoomSensitivity        float64 // Default 0.002 per wheel unit (valid 0.0005..0.01).
 	RenderMode                   RenderMode
 	Stats                        *Stats
 }

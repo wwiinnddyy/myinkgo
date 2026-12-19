@@ -13,9 +13,18 @@ type Span struct {
 }
 
 func (s *Stroke) Spans() iter.Seq[Span] {
+	return s.SpansWith(64)
+}
+
+// SpansWith partitions a stroke into bounded segment ranges of at most
+// maxSegments segments each (values <= 0 select the default 64).
+func (s *Stroke) SpansWith(maxSegments int) iter.Seq[Span] {
+	if maxSegments <= 0 {
+		maxSegments = 64
+	}
 	return func(yield func(Span) bool) {
 		for first := 0; first < len(s.points); {
-			last := min(first+64, len(s.points)-1)
+			last := min(first+maxSegments, len(s.points)-1)
 			r := EmptyRect()
 			for _, p := range s.points[first : last+1] {
 				r = r.Union(Rectangle(p.Position, p.Position).Expand(p.Radius))
