@@ -32,6 +32,8 @@ const (
 	codecNibExtension      = uint16(2)
 	codecDynamicsExtension = uint16(3)
 	codecDynamicsSize      = uint64(18)
+	codecStyleExtension    = uint16(4)
+	codecStyleSize         = uint64(34)
 	codecMandatory         = uint16(1)
 	codecDefaultBytes     = uint64(64 << 20)
 	codecDefaultStrokes   = uint64(100_000)
@@ -180,6 +182,23 @@ func Encode(w io.Writer, snapshot Snapshot) error {
 				return err
 			}
 		}
+		if s.brush.hasNonDefaultStyle() {
+			var extension [12]byte
+			binary.LittleEndian.PutUint16(extension[:2], codecStyleExtension)
+			binary.LittleEndian.PutUint64(extension[4:12], codecStyleSize)
+			if _, err := out.Write(extension[:]); err != nil {
+				return err
+			}
+			var st [34]byte
+			codecPutFloat(st[0:8], s.brush.TaperStart)
+			codecPutFloat(st[8:16], s.brush.TaperEnd)
+			codecPutFloat(st[16:24], s.brush.VelocityWidth)
+			codecPutFloat(st[24:32], s.brush.TiltAspectGain)
+			st[32] = byte(s.brush.CapStyle)
+			if _, err := out.Write(st[:]); err != nil {
+				return err
+			}
+		}
 		if len(s.raw) != 0 {
 			var extension [20]byte
 			binary.LittleEndian.PutUint16(extension[:2], codecRawExtension)
@@ -206,6 +225,9 @@ func codecRecordSize(s *Stroke) uint64 {
 	}
 	if s.brush.hasNonDefaultDynamics() {
 		n += codecExtensionBytes + codecDynamicsSize
+	}
+	if s.brush.hasNonDefaultStyle() {
+		n += codecExtensionBytes + codecStyleSize
 	}
 	if len(s.raw) != 0 {
 		n += codecExtensionBytes + 8 + uint64(len(s.raw))*codecSampleBytes
@@ -393,6 +415,7 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 	rawSeen := false
 	nibSeen := false
 	dynSeen := false
+	styleSeen := false
 	for in.left != 0 {
 		var extension [12]byte
 		if err := in.read(extension[:]); err != nil {
@@ -441,6 +464,28 @@ func codecReadStroke(in *codecRecordInput, limits DecodeOptions, pointsLeft *uin
 			brush.TiltWidthGain = codecFloat(dyn[0:8])
 			brush.TiltAffectsAngle = dyn[8]&1 != 0
 			brush.TwistAffectsAngle = dyn[8]&2 != 0
+			if err := brush.Validate(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if tag == codecStyleExtension {
+			if styleSeen || size != codecStyleSize {
+				return nil, codecInvalid("duplicate or malformed style extension")
+			}
+			styleSeen = true
+			var st [34]byte
+			if err := in.read(st[:]); err != nil {
+				return nil, err
+			}
+			if st[33] != 0 {
+				return nil, codecInvalid("style extension reserved byte is nonzero")
+			}
+			brush.TaperStart = codecFloat(st[0:8])
+			brush.TaperEnd = codecFloat(st[8:16])
+			brush.VelocityWidth = codecFloat(st[16:24])
+			brush.TiltAspectGain = codecFloat(st[24:32])
+			brush.CapStyle = CapStyle(st[32])
 			if err := brush.Validate(); err != nil {
 				return nil, err
 			}

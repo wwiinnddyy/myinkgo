@@ -18,9 +18,9 @@ func brushColor(b ink.Brush, opaque bool) style.Color {
 
 // appendGeometry consumes borrowed float64 contours immediately. All conversion
 // to float32 happens after world clipping and subtraction of the tile origin.
-func (r *renderer) appendGeometry(count int, at func(int) ink.Point, clip ink.Rect) bool {
+func (r *renderer) appendGeometry(count int, at func(int) ink.Point, clip ink.Rect, capStyle ink.CapStyle) bool {
 	nonempty := false
-	r.geometry.Range(count, at, clip, r.tessTolerance/r.density, func(vertices []ink.Vec) {
+	r.geometry.RangeWithCap(count, at, clip, r.tessTolerance/r.density, capStyle, func(vertices []ink.Vec) {
 		if len(vertices) < 3 {
 			return
 		}
@@ -36,6 +36,92 @@ func (r *renderer) appendGeometry(count int, at func(int) ink.Point, clip ink.Re
 		r.path.Close()
 	})
 	return nonempty
+}
+
+func (r *renderer) drawDirectStroke(p *ui.Painter, box ui.Rect, count int, at func(int) ink.Point, brush ink.Brush, view ink.Viewport, clip ink.Rect) {
+	if count == 0 {
+		return
+	}
+	if r.forceWetPolyline && count >= 2 {
+		r.line = r.line[:0]
+		sum := 0.0
+		for i := range count {
+			pt := at(i)
+			sum += pt.Radius
+			q := view.WorldToScreen(pt.Position)
+			r.line = append(r.line, [2]float32{box.X + float32(q.X), box.Y + float32(q.Y)})
+		}
+		w := float32(2 * (sum / float64(count)) * view.Scale)
+		p.StrokePolyline(r.line, max(1, w), brushColor(brush, false))
+		return
+	}
+	r.path.Reset()
+	nonempty := false
+	r.geometry.RangeWithCap(count, at, clip, r.tessTolerance/max(.25, view.Scale), brush.CapStyle, func(vertices []ink.Vec) {
+		if len(vertices) < 3 {
+			return
+		}
+		nonempty = true
+		for i, v := range vertices {
+			q := view.WorldToScreen(v)
+			x, y := box.X+float32(q.X), box.Y+float32(q.Y)
+			if i == 0 {
+				r.path.MoveTo(x, y)
+			} else {
+				r.path.LineTo(x, y)
+			}
+		}
+		r.path.Close()
+	})
+	if nonempty {
+		p.FillPath(&r.path, brushColor(brush, false))
+	}
+}
+
+func (r *renderer) directDryPaint(p *ui.Painter, box ui.Rect) {
+	if r.disposed {
+		return
+	}
+	r.stats.DirectRedraws++
+	view := r.editor.Viewport()
+	clip := ink.Rectangle(view.ScreenToWorld(ink.Vec{}), view.ScreenToWorld(ink.Vec{X: float64(box.W), Y: float64(box.H)}))
+	strokes := r.editor.ViewQuery(clip)
+	p.Clip(box, 0, func() {
+		for _, s := range strokes {
+			r.stats.DirectStrokesPainted++
+			r.drawDirectStroke(p, box, s.PointCount(), s.PointAt, s.Brush(), view, clip)
+		}
+	})
+}
+
+func (r *renderer) directWetPaint(p *ui.Painter, box ui.Rect) {
+	if r.disposed {
+		return
+	}
+	view := r.editor.Viewport()
+	clip := ink.Rectangle(view.ScreenToWorld(ink.Vec{}), view.ScreenToWorld(ink.Vec{X: float64(box.W), Y: float64(box.H)}))
+	p.Clip(box, 0, func() {
+		if b := r.editor.ActiveBuilder(); b != nil && b.PointCount() > 0 {
+			bn := b.PointCount()
+			pred := b.Prediction()
+			total := bn + len(pred)
+			at := func(i int) ink.Point {
+				if i < bn {
+					return b.PointAt(i)
+				}
+				return pred[i-bn]
+			}
+			r.drawDirectStroke(p, box, total, at, r.editor.ActiveBrush(), view, clip)
+		}
+	})
+}
+
+// directPaint is the untiled, unseparated baseline (NO #3770 wet/dry split,
+// NO tile ui.Canvases, NO sealed spans): every repaint draws every visible
+// dry stroke and the active wet stroke straight onto the Painter.
+func (r *renderer) directPaint(p *ui.Painter, box ui.Rect) {
+	r.directDryPaint(p, box)
+	r.directWetPaint(p, box)
 }
 
 func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
@@ -205,19 +291,32 @@ func (r *renderer) constantLine(count int, at func(int) ink.Point, clip ink.Rect
 	return float32(2 * radius * r.density), anyLength
 }
 
-func (r *renderer) drawWetRange(cp *ui.Painter, count int, at func(int) ink.Point, clip ink.Rect, brush ink.Brush) bool {
+func (r *renderer) drawWetRange(cp *ui.Painter, count int, at func(int) ink.Point, clip ink.Rect, brush ink.Brush, capStyle ink.CapStyle) bool {
+	opaque := !r.naiveHighlighterOverlap
+	if r.forceWetPolyline && count >= 2 {
+		r.line = r.line[:0]
+		sum := 0.0
+		for i := range count {
+			pt := at(i)
+			sum += pt.Radius
+			r.line = append(r.line, [2]float32{float32((pt.Position.X - clip.Min.X) * r.density), float32((pt.Position.Y - clip.Min.Y) * r.density)})
+		}
+		w := float32(2 * (sum / float64(count)) * r.density)
+		cp.StrokePolyline(r.line, max(1, w), brushColor(brush, opaque))
+		return true
+	}
 	if width, constant := r.constantLine(count, at, clip); constant {
 		if len(r.line) == 0 {
 			return false
 		}
-		cp.StrokePolyline(r.line, width, brushColor(brush, true))
+		cp.StrokePolyline(r.line, width, brushColor(brush, opaque))
 		return true
 	}
 	r.path.Reset()
-	if !r.appendGeometry(count, at, clip) {
+	if !r.appendGeometry(count, at, clip, capStyle) {
 		return false
 	}
-	cp.FillPath(&r.path, brushColor(brush, true))
+	cp.FillPath(&r.path, brushColor(brush, opaque))
 	return true
 }
 
@@ -237,7 +336,8 @@ func (r *renderer) sealedRaster(p *ui.Painter, c ink.Cell, t *wetTile, id int) s
 	}
 	painted := false
 	cv.Draw(p, func(cp *ui.Painter) {
-		painted = r.drawWetRange(cp, span.last-span.first+1, at, r.tileRect(c, r.density), r.editor.ActiveBrush())
+		// Use RoundCap on interior sealed span boundaries so FlatCap never cuts seams.
+		painted = r.drawWetRange(cp, span.last-span.first+1, at, r.tileRect(c, r.density), r.editor.ActiveBrush(), ink.RoundCap)
 	})
 	bytes := r.canvasBytes(r.density)
 	if painted {
@@ -301,12 +401,16 @@ func (r *renderer) drawWet(p *ui.Painter, c ink.Cell, t *wetTile) {
 				cp.ImageRegion(image.canvas.Bitmap(), full, full)
 			} else {
 				at := func(i int) ink.Point { return r.builder.PointAt(s.first + i) }
-				if r.drawWetRange(cp, s.last-s.first+1, at, clip, brush) {
+				capS := ink.RoundCap
+				if s.first == 0 && len(r.prediction) == 0 {
+					capS = brush.CapStyle
+				}
+				if r.drawWetRange(cp, s.last-s.first+1, at, clip, brush, capS) {
 					masks++
 				}
 			}
 		})
-		if prediction && r.drawWetRange(cp, len(r.prediction), func(i int) ink.Point { return r.prediction[i] }, clip, brush) {
+		if prediction && r.drawWetRange(cp, len(r.prediction), func(i int) ink.Point { return r.prediction[i] }, clip, brush, ink.RoundCap) {
 			masks++
 		}
 	})
@@ -360,7 +464,11 @@ func (r *renderer) wetPaint(p *ui.Painter, box ui.Rect) {
 					r.drawWet(p, c, t)
 				}
 				if t.visible {
-					r.paintTile(p, box, c, t.canvas, r.editor.ActiveBrush().Color.A)
+					alpha := r.editor.ActiveBrush().Color.A
+					if r.naiveHighlighterOverlap {
+						alpha = 255
+					}
+					r.paintTile(p, box, c, t.canvas, alpha)
 				}
 			}
 		}
@@ -414,7 +522,7 @@ func (r *renderer) overlayPaint(p *ui.Painter, box ui.Rect) {
 		}
 		tool := r.editor.Tool()
 		if cursor, ok := r.editor.Cursor(); ok && (tool == ink.WholeEraserTool || tool == ink.PartialEraserTool) {
-			radius := float32(r.editor.EraserRadius())
+			radius := float32(r.editor.ActiveEraserRadius())
 			p.Border(ui.Rect{X: box.X + float32(cursor.X) - radius, Y: box.Y + float32(cursor.Y) - radius, W: 2 * radius, H: 2 * radius}, style.RGBA(80, 88, 103, 1), 1, radius)
 		}
 	})

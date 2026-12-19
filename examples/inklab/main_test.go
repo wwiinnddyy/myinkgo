@@ -134,10 +134,10 @@ func TestInkLabBrushChangesOnlyFutureInkAndTiltPreset(t *testing.T) {
 	if second.Brush().Width != 80 || second.Brush().Color.A != 255 || second.Brush().Kind != ink.Highlighter {
 		t.Fatalf("new stroke brush=%+v", second.Brush())
 	}
-	clickLab(t, tester, "倾斜书法")
-	tiltBrush := a.editor.Brush()
-	if !tiltBrush.TiltAffectsAngle || !tiltBrush.TwistAffectsAngle || tiltBrush.TiltWidthGain <= 0 {
-		t.Fatalf("tilt preset did not enable dynamics: %+v", tiltBrush)
+	clickLab(t, tester, "毛笔软笔")
+	brushPen := a.editor.Brush()
+	if brushPen.Tip != ink.BrushPenTip || brushPen.TaperEnd <= 0 {
+		t.Fatalf("brush pen preset did not configure BrushPenTip/taper: %+v", brushPen)
 	}
 	clickLab(t, tester, "清空")
 	clickLab(t, tester, "撤销")
@@ -178,7 +178,14 @@ func TestInkLabPresetsRenderModesAndTileSize(t *testing.T) {
 		tip  ink.TipKind
 		kind ink.BrushKind
 	}{
-		{ink.RoundTip, ink.Pen}, {ink.RoundTip, ink.Pen}, {ink.ChiselTip, ink.Pen}, {ink.MarkerTip, ink.Pen}, {ink.RoundTip, ink.Highlighter}, {ink.ChiselTip, ink.Pen},
+		{ink.RoundTip, ink.Pen},
+		{ink.FountainTip, ink.Pen},
+		{ink.BrushPenTip, ink.Pen},
+		{ink.ChiselTip, ink.Pen},
+		{ink.PencilTip, ink.Pen},
+		{ink.BallpointTip, ink.Pen},
+		{ink.MarkerTip, ink.Pen},
+		{ink.RoundTip, ink.Highlighter},
 	} {
 		a.useBrushPreset(preset)
 		brush := a.editor.Brush()
@@ -187,7 +194,7 @@ func TestInkLabPresetsRenderModesAndTileSize(t *testing.T) {
 		}
 		labStroke(t, tester)
 	}
-	if a.editor.Document().Len() != 6 || a.editor.Snapshot().StrokeAt(2).Brush().NibAspect != .14 {
+	if a.editor.Document().Len() != 8 || a.editor.Snapshot().StrokeAt(3).Brush().NibAspect != .14 {
 		t.Fatal("presets did not produce distinct persistent strokes")
 	}
 	clickLab(t, tester, "渲染")
@@ -196,7 +203,7 @@ func TestInkLabPresetsRenderModesAndTileSize(t *testing.T) {
 		t.Fatalf("tile size=%v, want 512", a.renderCfg.Peek().TileDIP)
 	}
 	document := labBytes(t, a)
-	clickLab(t, tester, "合并重绘")
+	clickLab(t, tester, "合并重绘（有瓦片无分离）")
 	if a.renderMode.Peek() != myinkui.RenderCombined || !bytes.Equal(document, labBytes(t, a)) {
 		t.Fatal("combined redraw changed content or was not applied")
 	}
@@ -204,7 +211,23 @@ func TestInkLabPresetsRenderModesAndTileSize(t *testing.T) {
 	if a.stats.Peek().CombinedRedraws == 0 {
 		t.Fatal("combined rendering counter remained zero")
 	}
-	clickLab(t, tester, "湿/干分离")
+	clickLab(t, tester, "单层直绘（#3770前）")
+	if a.renderMode.Peek() != myinkui.RenderDirectUntiled || !bytes.Equal(document, labBytes(t, a)) {
+		t.Fatal("direct untiled mode changed content or was not applied")
+	}
+	clickLab(t, tester, "读取统计")
+	if a.stats.Peek().DirectRedraws == 0 {
+		t.Fatal("direct redraw counter remained zero")
+	}
+	clickLab(t, tester, "分离直绘（有分离无瓦片）")
+	if a.renderMode.Peek() != myinkui.RenderDirectSeparated || !bytes.Equal(document, labBytes(t, a)) {
+		t.Fatal("direct separated mode changed content or was not applied")
+	}
+	clickLab(t, tester, "读取统计")
+	if a.stats.Peek().DirectRedraws == 0 {
+		t.Fatal("direct separated redraw counter remained zero")
+	}
+	clickLab(t, tester, "湿/干分离（#3770后·默认）")
 	if a.renderMode.Peek() != myinkui.RenderWetDrySeparated {
 		t.Fatal("separated render mode was not restored")
 	}

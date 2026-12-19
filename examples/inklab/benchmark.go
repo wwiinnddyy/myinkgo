@@ -27,6 +27,8 @@ type benchResult struct {
 	WetTiles    uint64
 	DryTiles    uint64
 	Combined    uint64
+	Direct      uint64
+	DirectInk   uint64
 	Repaints    uint64
 	ModelSteps  uint64
 	PredSteps   int
@@ -202,6 +204,8 @@ func (a *labApp) runBenchmark() {
 		WetTiles:    after.WetTileBuilds - before.WetTileBuilds,
 		DryTiles:    after.DryTileBuilds - before.DryTileBuilds,
 		Combined:    after.CombinedRedraws - before.CombinedRedraws,
+		Direct:      after.DirectRedraws - before.DirectRedraws,
+		DirectInk:   after.DirectStrokesPainted - before.DirectStrokesPainted,
 		Repaints:    after.RepaintRequests - before.RepaintRequests,
 		ModelSteps:  ms.Steps,
 		PredSteps:   peakPred,

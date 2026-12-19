@@ -134,3 +134,65 @@ func TestCanvasOnTouchDrawsAndSuppressesWindowsGesturePan(t *testing.T) {
 		t.Fatal("disabled finger drawing should pan on touch drag")
 	}
 }
+
+func TestRenderDirectUntiledBaselineAndStats(t *testing.T) {
+	e, err := ink.NewEditor(ink.Snapshot{}, ink.EditorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stats Stats
+	tester := ui.NewTester(func() {
+		CanvasWithOptions(e, Options{RenderMode: RenderDirectUntiled, Stats: &stats})
+	}, 400, 300)
+	defer tester.Close()
+
+	tester.Drag(ui.Point{X: 20, Y: 40}, ui.Point{X: 160, Y: 80})
+	tester.Frame()
+	if stats.DirectRedraws == 0 || stats.DirectStrokesPainted == 0 {
+		t.Fatalf("expected direct mode counters >0, got %+v", stats)
+	}
+	if stats.CanvasCreations != 0 {
+		t.Fatalf("direct untiled mode should create 0 canvases, got %d", stats.CanvasCreations)
+	}
+	if e.Document().Len() != 1 {
+		t.Fatalf("strokes=%d, want 1", e.Document().Len())
+	}
+}
+
+func TestRenderDirectSeparatedSkipsDryRedrawAndZeroCanvases(t *testing.T) {
+	e, err := ink.NewEditor(ink.Snapshot{}, ink.EditorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stats Stats
+	tester := ui.NewTester(func() {
+		CanvasWithOptions(e, Options{RenderMode: RenderDirectSeparated, Stats: &stats})
+	}, 400, 300)
+	defer tester.Close()
+
+	// Seed one dry stroke.
+	tester.Drag(ui.Point{X: 20, Y: 40}, ui.Point{X: 160, Y: 80})
+	tester.Frame()
+	dryAfterSeed := stats.DirectRedraws
+	if dryAfterSeed == 0 || stats.CanvasCreations != 0 {
+		t.Fatalf("unexpected seed stats: %+v", stats)
+	}
+	// Start a second wet stroke (initial Press also focuses root).
+	tester.Press(ui.Point{X: 40, Y: 120}, 0)
+	tester.Frame()
+	dryAfterPress := stats.DirectRedraws
+	tester.MoveTo(ui.Point{X: 80, Y: 125})
+	tester.MoveTo(ui.Point{X: 120, Y: 130})
+	tester.Frame()
+	if stats.DirectRedraws != dryAfterPress {
+		t.Fatalf("wet moves must not redraw dry layer in RenderDirectSeparated: before=%d after=%d", dryAfterPress, stats.DirectRedraws)
+	}
+	tester.Release(ui.Point{X: 140, Y: 135})
+	tester.Frame()
+	if stats.DirectRedraws <= dryAfterPress {
+		t.Fatalf("expected dry layer redraw on pen-up commit: before=%d after=%d", dryAfterPress, stats.DirectRedraws)
+	}
+	if stats.CanvasCreations != 0 {
+		t.Fatalf("direct separated mode should create 0 canvases, got %d", stats.CanvasCreations)
+	}
+}

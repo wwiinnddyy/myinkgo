@@ -32,8 +32,8 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 	} else if zoomSensitivity > 0.01 {
 		zoomSensitivity = 0.01
 	}
-	if r.renderMode == RenderCombined {
-		// Combined mode has one retained paint element; its first frame must
+	if r.renderMode == RenderCombined || r.renderMode == RenderDirectUntiled {
+		// Single-layer modes have one retained paint element; its first frame must
 		// include the current document just like the separated path.
 		r.update(ink.Update{Dry: true, Wet: true, Viewport: true, Reset: true})
 	}
@@ -74,13 +74,21 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 				style.Width(style.Fill), style.Height(style.Fill),
 			)
 		}
-		if r.renderMode == RenderCombined {
+		switch r.renderMode {
+		case RenderCombined:
 			combined = layer().Draw(func(p *ui.Painter, box ui.Rect) {
 				r.stats.CombinedRedraws++
 				r.dryPaint(p, box)
 				r.wetPaint(p, box)
 			})
-		} else {
+		case RenderDirectUntiled:
+			combined = layer().Draw(func(p *ui.Painter, box ui.Rect) {
+				r.directPaint(p, box)
+			})
+		case RenderDirectSeparated:
+			dry = layer().Draw(r.directDryPaint)
+			wet = layer().Draw(r.directWetPaint)
+		default:
 			dry = layer().Draw(r.dryPaint)
 			wet = layer().Draw(r.wetPaint)
 		}
@@ -94,7 +102,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			normalizer.reset()
 		}
 		r.update(update)
-		if r.renderMode == RenderCombined {
+		if r.renderMode == RenderCombined || r.renderMode == RenderDirectUntiled {
 			if update.Dry || update.Wet || update.Viewport || update.Reset {
 				repaint(combined)
 			}
@@ -193,6 +201,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 					report(err)
 					touchDrawing = false
 				} else if deliver {
+					in.ContactWidth, in.ContactHeight = float64(ev.Width), float64(ev.Height)
 					dispatch(in, normalizer.lastNative, normalizer.lastDelta)
 				}
 			}
@@ -214,6 +223,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			if in, deliver, err := normalizer.normalize(pev, false); err != nil {
 				report(err)
 			} else if deliver {
+				in.ContactWidth, in.ContactHeight = float64(ev.Width), float64(ev.Height)
 				dispatch(in, normalizer.lastNative, normalizer.lastDelta)
 			}
 		case ui.TouchEnded, ui.TouchCanceled:
@@ -237,6 +247,7 @@ func CanvasWithOptions(editor *ink.Editor, options Options, attrs ...style.Attr)
 			if in, deliver, err := normalizer.normalize(pev, false); err != nil {
 				report(err)
 			} else if deliver {
+				in.ContactWidth, in.ContactHeight = float64(ev.Width), float64(ev.Height)
 				dispatch(in, normalizer.lastNative, normalizer.lastDelta)
 			}
 		}

@@ -24,6 +24,17 @@ type EraserBehavior uint8
 const (
 	FixedEraser EraserBehavior = iota
 	SpeedEraser
+	PressureEraser
+	PalmEraser
+)
+
+// EraserFilter restricts which ink kinds an eraser gesture may affect.
+type EraserFilter uint8
+
+const (
+	EraseAll EraserFilter = iota
+	ErasePenOnly
+	EraseHighlighterOnly
 )
 
 type Device uint8
@@ -45,17 +56,21 @@ const (
 
 // PointerInput uses element-local DIPs. Time retains one source-clock basis.
 type PointerInput struct {
-	Kind       InputKind
-	Sample     Sample
-	Device     Device
-	Button     int
-	Shift, Pan bool
+	Kind                        InputKind
+	Sample                      Sample
+	Device                      Device
+	Button                      int
+	Shift, Pan                  bool
+	ContactWidth, ContactHeight float64 // Optional touch contact size in DIPs for PalmEraser.
 }
-// EraserOptions configures the speed-responsive eraser curve. Zero selects defaults.
+// EraserOptions configures dynamic eraser behaviors (speed, pressure, palm).
+// Zero selects defaults.
 type EraserOptions struct {
-	RefSpeed float64 // Default 1200 world units/second.
-	MinScale float64 // Default 0.5, radius multiplier at zero speed.
-	MaxScale float64 // Default 2.5, radius multiplier at RefSpeed and above.
+	RefSpeed    float64 // Default 1200 world units/second.
+	MinScale    float64 // Default 0.5, radius multiplier at zero speed/pressure.
+	MaxScale    float64 // Default 2.5, radius multiplier at max speed/pressure.
+	PalmMinSize float64 // Default 24 DIPs contact width/height threshold for PalmEraser.
+	PalmScale   float64 // Default 3.0, maximum multiplier when contact reaches 2x PalmMinSize.
 }
 
 func (o EraserOptions) withDefaults() (EraserOptions, error) {
@@ -68,7 +83,14 @@ func (o EraserOptions) withDefaults() (EraserOptions, error) {
 	if o.MaxScale == 0 {
 		o.MaxScale = 2.5
 	}
-	if !finite(o.RefSpeed) || o.RefSpeed <= 0 || !finite(o.MinScale) || o.MinScale <= 0 || !finite(o.MaxScale) || o.MaxScale < o.MinScale {
+	if o.PalmMinSize == 0 {
+		o.PalmMinSize = 24
+	}
+	if o.PalmScale == 0 {
+		o.PalmScale = 3.0
+	}
+	if !finite(o.RefSpeed) || o.RefSpeed <= 0 || !finite(o.MinScale) || o.MinScale <= 0 || !finite(o.MaxScale) || o.MaxScale < o.MinScale ||
+		!finite(o.PalmMinSize) || o.PalmMinSize <= 0 || !finite(o.PalmScale) || o.PalmScale < 1 {
 		return EraserOptions{}, ErrInvalid
 	}
 	return o, nil
@@ -135,6 +157,7 @@ type EditorOptions struct {
 	FingerDrawing  bool
 	EraserRadius   float64
 	EraserBehavior EraserBehavior
+	EraserFilter   EraserFilter
 }
 
 // Update distinguishes content/preview work from wet and overlay-only changes.
@@ -186,6 +209,7 @@ type Editor struct {
 	radius           float64
 	selection        map[StrokeID]bool
 	builder          *StrokeBuilder
+	tipProfile       TipProfile
 	lastModelStats   ModelStats
 	lastPointer      PointerInput
 	hasLastPointer   bool
@@ -203,7 +227,7 @@ func NewEditor(snapshot Snapshot, options EditorOptions) (*Editor, error) {
 	if !finite(options.EraserRadius) || options.EraserRadius <= 0 {
 		return nil, ErrInvalid
 	}
-	if options.EraserBehavior > SpeedEraser {
+	if options.EraserBehavior > PalmEraser || options.EraserFilter > EraseHighlighterOnly {
 		return nil, ErrInvalid
 	}
 	eraserOpts, err := options.Eraser.withDefaults()
@@ -283,7 +307,34 @@ func (e *Editor) Viewport() Viewport             { return e.view }
 func (e *Editor) FingerDrawing() bool            { return e.options.FingerDrawing }
 func (e *Editor) EraserRadius() float64          { return e.radius }
 func (e *Editor) EraserBehavior() EraserBehavior { return e.options.EraserBehavior }
+func (e *Editor) EraserFilter() EraserFilter     { return e.options.EraserFilter }
 func (e *Editor) EraserOptions() EraserOptions   { return e.options.Eraser }
+
+// ActiveEraserRadius returns the current eraser radius in screen DIPs,
+// reflecting live speed/pressure/palm scaling during an active erase gesture.
+func (e *Editor) ActiveEraserRadius() float64 {
+	if e.gesture != nil && (e.gesture.kind == WholeEraserTool || e.gesture.kind == PartialEraserTool) {
+		return e.gesture.radius * e.gesture.view.Scale
+	}
+	return e.radius
+}
+
+// SetTipProfile attaches an optional custom nib radius function for future strokes.
+func (e *Editor) SetTipProfile(fn TipProfile) { e.tipProfile = fn }
+
+// SetEraserFilter chooses which ink kinds future eraser gestures may erase.
+func (e *Editor) SetEraserFilter(filter EraserFilter) error {
+	if filter > EraseHighlighterOnly {
+		return ErrInvalid
+	}
+	if filter == e.options.EraserFilter {
+		return nil
+	}
+	e.Cancel()
+	e.options.EraserFilter = filter
+	e.emit(Update{Overlay: true, State: true})
+	return nil
+}
 func (e *Editor) ViewportOptions() ViewportOptions { return e.options.Viewport }
 func (e *Editor) InteractionOptions() InteractionOptions { return e.options.Interaction }
 func (e *Editor) HistoryOptions() HistoryOptions { return e.doc.HistoryOptions() }
@@ -410,10 +461,10 @@ func (e *Editor) SetEraserRadius(r float64) error {
 	return nil
 }
 
-// SetEraserBehavior chooses a fixed-radius or speed-responsive eraser for
-// future gestures. Existing content and history are unaffected.
+// SetEraserBehavior chooses a fixed, speed, pressure, or palm-responsive eraser
+// for future gestures. Existing content and history are unaffected.
 func (e *Editor) SetEraserBehavior(mode EraserBehavior) error {
-	if mode > SpeedEraser {
+	if mode > PalmEraser {
 		return ErrInvalid
 	}
 	if mode == e.options.EraserBehavior {
@@ -673,7 +724,7 @@ func (e *Editor) Pointer(in PointerInput) error {
 			return err
 		}
 	} else if g.kind == WholeEraserTool || g.kind == PartialEraserTool {
-		e.updateEraserRadius(g, p, in.Sample.Time)
+		e.updateEraserRadius(g, p, in)
 		if err := e.eraseTo(p); err != nil {
 			return err
 		}
@@ -748,7 +799,10 @@ func (e *Editor) press(in PointerInput) error {
 	if !g.start.Valid() {
 		return ErrInvalid
 	}
-	if in.Pan || in.Button == 2 || in.Device == Finger && !e.options.FingerDrawing {
+	isPalmErase := (g.kind == WholeEraserTool || g.kind == PartialEraserTool) &&
+		g.behavior == PalmEraser &&
+		max(in.ContactWidth, in.ContactHeight) >= e.options.Eraser.PalmMinSize
+	if in.Pan || in.Button == 2 || (in.Device == Finger && !e.options.FingerDrawing && !isPalmErase) {
 		g.kind = PanTool
 	}
 	if g.kind == PanTool {
@@ -762,6 +816,9 @@ func (e *Editor) press(in PointerInput) error {
 		b, err := NewStrokeBuilder(e.Brush(), options)
 		if err != nil {
 			return err
+		}
+		if e.tipProfile != nil {
+			b.SetTipProfile(e.tipProfile)
 		}
 		s := in.Sample
 		s.Position = g.start
@@ -781,6 +838,7 @@ func (e *Editor) press(in PointerInput) error {
 		g.tx = tx
 		g.replacements = make(map[StrokeID][]*Stroke)
 		g.owners = make(map[StrokeID]StrokeID)
+		e.updateEraserRadius(g, g.start, in)
 		e.gesture = g
 		if err = e.eraseTo(g.start); err != nil {
 			e.Cancel()
@@ -825,23 +883,42 @@ func (e *Editor) press(in PointerInput) error {
 	e.emit(Update{Overlay: true, State: true})
 	return nil
 }
-func (e *Editor) updateEraserRadius(g *editorGesture, p Vec, timeMS float64) {
-	if g.behavior != SpeedEraser || !g.hasInputTime || timeMS <= g.lastInputTime {
-		if g.behavior == FixedEraser {
+func (e *Editor) updateEraserRadius(g *editorGesture, p Vec, in PointerInput) {
+	eo := e.options.Eraser
+	timeMS := in.Sample.Time
+	switch g.behavior {
+	case FixedEraser:
+		g.radius = g.baseRadius
+	case PressureEraser:
+		if in.Sample.PressureKnown {
+			g.radius = g.baseRadius * lerp(eo.MinScale, eo.MaxScale, clamp(in.Sample.Pressure, 0, 1))
+		} else {
 			g.radius = g.baseRadius
 		}
-		if timeMS >= g.lastInputTime {
-			g.lastInputTime = timeMS
+	case PalmEraser:
+		contact := max(in.ContactWidth, in.ContactHeight)
+		if contact >= eo.PalmMinSize {
+			ratio := clamp((contact-eo.PalmMinSize)/eo.PalmMinSize, 0, 1)
+			g.radius = g.baseRadius * lerp(1.5, eo.PalmScale, ratio)
+		} else {
+			g.radius = g.baseRadius
 		}
-		return
+	case SpeedEraser:
+		if !g.hasInputTime || timeMS <= g.lastInputTime {
+			if timeMS >= g.lastInputTime {
+				g.lastInputTime = timeMS
+			}
+			return
+		}
+		dt := timeMS - g.lastInputTime
+		distance := p.Sub(g.last).Length()
+		speed := distance * 1000 / dt
+		ratio := clamp(speed/eo.RefSpeed, 0, 1)
+		g.radius = g.baseRadius * lerp(eo.MinScale, eo.MaxScale, ratio)
 	}
-	dt := timeMS - g.lastInputTime
-	distance := p.Sub(g.last).Length()
-	speed := distance * 1000 / dt
-	eo := e.options.Eraser
-	ratio := clamp(speed/eo.RefSpeed, 0, 1)
-	g.radius = g.baseRadius * lerp(eo.MinScale, eo.MaxScale, ratio)
-	g.lastInputTime = timeMS
+	if timeMS >= g.lastInputTime {
+		g.lastInputTime = timeMS
+	}
 }
 
 func (e *Editor) eraseTo(p Vec) error {
@@ -867,6 +944,10 @@ func (e *Editor) eraseTo(p Vec) error {
 		if !ok {
 			original, found := e.doc.Stroke(owner)
 			if !found {
+				continue
+			}
+			if e.options.EraserFilter == ErasePenOnly && original.Brush().Kind != Pen ||
+				e.options.EraserFilter == EraseHighlighterOnly && original.Brush().Kind != Highlighter {
 				continue
 			}
 			parts = []*Stroke{original}

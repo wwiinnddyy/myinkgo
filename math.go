@@ -17,6 +17,7 @@ func (v Vec) Add(w Vec) Vec         { return Vec{v.X + w.X, v.Y + w.Y} }
 func (v Vec) Sub(w Vec) Vec         { return Vec{v.X - w.X, v.Y - w.Y} }
 func (v Vec) Mul(s float64) Vec     { return Vec{v.X * s, v.Y * s} }
 func (v Vec) Dot(w Vec) float64     { return v.X*w.X + v.Y*w.Y }
+func (v Vec) Cross(w Vec) float64   { return v.X*w.Y - v.Y*w.X }
 func (v Vec) Length() float64       { return math.Hypot(v.X, v.Y) }
 func (v Vec) Valid() bool           { return finite(v.X) && finite(v.Y) }
 func finite(v float64) bool         { return !math.IsNaN(v) && !math.IsInf(v, 0) }

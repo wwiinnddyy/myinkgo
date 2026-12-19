@@ -16,15 +16,17 @@ const (
 )
 
 type renderConfig struct {
-	Mode                  myinkui.RenderMode `json:"render_mode"`
-	DryBytes              int64              `json:"dry_cache_bytes"`
-	WetBytes              int64              `json:"wet_cache_bytes"`
-	TileDIP               float64            `json:"tile_dip"`
-	TileGutter            int                `json:"tile_gutter"`
-	SpanSegments          int                `json:"span_segments"`
-	MaxDensity            float64            `json:"max_density"`
-	TessellationTolerance float64            `json:"tessellation_tolerance"`
-	ScrollZoomSensitivity float64            `json:"scroll_zoom_sensitivity"`
+	Mode                    myinkui.RenderMode `json:"render_mode"`
+	DryBytes                int64              `json:"dry_cache_bytes"`
+	WetBytes                int64              `json:"wet_cache_bytes"`
+	TileDIP                 float64            `json:"tile_dip"`
+	TileGutter              int                `json:"tile_gutter"`
+	SpanSegments            int                `json:"span_segments"`
+	MaxDensity              float64            `json:"max_density"`
+	TessellationTolerance   float64            `json:"tessellation_tolerance"`
+	ScrollZoomSensitivity   float64            `json:"scroll_zoom_sensitivity"`
+	ForceWetPolyline        bool               `json:"force_wet_polyline"`
+	NaiveHighlighterOverlap bool               `json:"naive_highlighter_overlap"`
 }
 
 func defaultRenderConfig() renderConfig {
@@ -75,6 +77,7 @@ type labConfig struct {
 	Model          ink.ModelOptions       `json:"model"`
 	EraserRadius   float64                `json:"eraser_radius_dip"`
 	EraserBehavior ink.EraserBehavior     `json:"eraser_behavior"`
+	EraserFilter   ink.EraserFilter       `json:"eraser_filter"`
 	Eraser         ink.EraserOptions      `json:"eraser"`
 	Viewport       ink.ViewportOptions    `json:"viewport"`
 	Interaction    ink.InteractionOptions `json:"interaction"`
@@ -123,6 +126,9 @@ func defaultModelOptions() ink.ModelOptions {
 		DisablePrediction:          false,
 		MaxPredictionSteps:         24,
 		PredictionSnapDIP:          0.05,
+		SpeedSmoothingMS:           28,
+		MaxAngleStepRad:            0.18,
+		LoopMitigationStrength:     0.25,
 	}
 }
 
@@ -151,15 +157,25 @@ var modelFields = []floatField[ink.ModelOptions]{
 		func(m ink.ModelOptions) float64 { return float64(m.MaxPredictionSteps) }, func(m *ink.ModelOptions, v float64) { m.MaxPredictionSteps = int(v) }},
 	{"pred-snap", "追赶吸附阈值", "%.2f DIP", .01, 1, .01,
 		func(m ink.ModelOptions) float64 { return m.PredictionSnapDIP }, func(m *ink.ModelOptions, v float64) { m.PredictionSnapDIP = v }},
+	{"speed-smooth-ms", "速度平滑窗口", "%.0f ms", 4, 120, 4,
+		func(m ink.ModelOptions) float64 { return m.SpeedSmoothingMS }, func(m *ink.ModelOptions, v float64) { m.SpeedSmoothingMS = v }},
+	{"max-angle-step", "曲线转角细分阈值", "%.2f rad", .05, .8, .01,
+		func(m ink.ModelOptions) float64 { return m.MaxAngleStepRad }, func(m *ink.ModelOptions, v float64) { m.MaxAngleStepRad = v }},
+	{"loop-mitigation", "回环防收缩强度", "%.2f", .05, 1, .05,
+		func(m ink.ModelOptions) float64 { return m.LoopMitigationStrength }, func(m *ink.ModelOptions, v float64) { m.LoopMitigationStrength = v }},
 }
 
 var eraserFields = []floatField[ink.EraserOptions]{
 	{"eraser-ref-speed", "速度橡皮参考速度", "%.0f DIP/s", 200, 3000, 50,
 		func(o ink.EraserOptions) float64 { return o.RefSpeed }, func(o *ink.EraserOptions, v float64) { o.RefSpeed = v }},
-	{"eraser-min-scale", "慢速倍率", "%.2f×", .1, 2, .05,
+	{"eraser-min-scale", "慢速/轻压倍率", "%.2f×", .1, 2, .05,
 		func(o ink.EraserOptions) float64 { return o.MinScale }, func(o *ink.EraserOptions, v float64) { o.MinScale = v }},
-	{"eraser-max-scale", "高速倍率", "%.2f×", .5, 6, .1,
+	{"eraser-max-scale", "高速/重压倍率", "%.2f×", .5, 6, .1,
 		func(o ink.EraserOptions) float64 { return o.MaxScale }, func(o *ink.EraserOptions, v float64) { o.MaxScale = v }},
+	{"eraser-palm-min", "手掌接触阈值", "%.0f DIP", 8, 80, 2,
+		func(o ink.EraserOptions) float64 { return o.PalmMinSize }, func(o *ink.EraserOptions, v float64) { o.PalmMinSize = v }},
+	{"eraser-palm-scale", "手掌最大倍率", "%.1f×", 1, 8, .5,
+		func(o ink.EraserOptions) float64 { return o.PalmScale }, func(o *ink.EraserOptions, v float64) { o.PalmScale = v }},
 }
 
 var viewportFields = []floatField[ink.ViewportOptions]{

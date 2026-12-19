@@ -196,18 +196,20 @@ func (a *labApp) paperView(c *ui.Context, t tinadecui.Tokens) {
 							a.paperBackground(p, box, pm, t.Dark)
 						})
 						myinkui.CanvasWithOptions(a.editor, myinkui.Options{
-							Stats:                 a.liveStats,
-							OnError:               a.report,
-							OnSample:              a.onSample,
-							DryCacheBytes:         rc.DryBytes,
-							WetCacheBytes:         rc.WetBytes,
-							TileDIP:               rc.TileDIP,
-							TileGutter:            rc.TileGutter,
-							SpanSegments:          rc.SpanSegments,
-							MaxDensity:            rc.MaxDensity,
-							TessellationTolerance: rc.TessellationTolerance,
-							ScrollZoomSensitivity: rc.ScrollZoomSensitivity,
-							RenderMode:            rc.Mode,
+							Stats:                   a.liveStats,
+							OnError:                 a.report,
+							OnSample:                a.onSample,
+							DryCacheBytes:           rc.DryBytes,
+							WetCacheBytes:           rc.WetBytes,
+							TileDIP:                 rc.TileDIP,
+							TileGutter:              rc.TileGutter,
+							SpanSegments:            rc.SpanSegments,
+							MaxDensity:              rc.MaxDensity,
+							TessellationTolerance:   rc.TessellationTolerance,
+							ScrollZoomSensitivity:   rc.ScrollZoomSensitivity,
+							ForceWetPolyline:        rc.ForceWetPolyline,
+							NaiveHighlighterOverlap: rc.NaiveHighlighterOverlap,
+							RenderMode:              rc.Mode,
 						}, style.Background(paperBG)).Key("ink-canvas").Label("试写画布")
 					})
 				})
@@ -303,35 +305,55 @@ func numberControl(t tinadecui.Tokens, label, key, format string, value *ui.Sign
 func (a *labApp) brushControls(c *ui.Context, t tinadecui.Tokens) {
 	ui.Text(func() string {
 		if a.state.Get().Tool == ink.HighlighterTool {
-			return "荧光笔 · 等宽圆头；整笔仅混合一次"
+			return "荧光笔 · 等宽圆头；默认单次混合（可在渲染页对照朴素叠画）"
 		}
 		switch a.tip.Get() {
+		case ink.FountainTip:
+			return "书法钢笔 · 椭圆方向笔锋 + 速度收细 + 起收笔锋锐"
+		case ink.BrushPenTip:
+			return "毛笔软笔 · 强压感张弛 + 显著起收锋 + 速度与倾角动态"
 		case ink.ChiselTip:
 			return "斜锋笔 · 方向/倾斜/旋转改变有效笔宽"
+		case ink.PencilTip:
+			return "铅笔素描 · 细锋高 Gamma + 倾角侧锋加宽"
+		case ink.BallpointTip:
+			return "圆珠笔 · 低压感波动的稳定细线"
 		case ink.MarkerTip:
-			return "马克笔 · 恒定宽度圆头"
+			return "马克笔 · 恒定宽度，忽略压感"
 		default:
 			return "圆头钢笔 · 半径由压感或移动速度决定"
 		}
 	}).Style(style.FontSize(t.Type.Compact), style.TextColor(t.TextPrimary))
 	sectionTitle(t, "笔锋预设")
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
-		for i, label := range []string{"圆头钢笔", "铅笔", "书法斜锋", "马克笔", "荧光笔", "倾斜书法"} {
+		for i, label := range []string{"圆头钢笔", "书法钢笔", "毛笔软笔", "斜锋书法", "铅笔素描", "圆珠笔", "平头马克", "荧光笔"} {
 			preset := i
 			labButton(label, fmt.Sprintf("brush-preset-%d", i), tinadecui.ButtonSecondary, func() { a.useBrushPreset(preset) })
 		}
 	})
 	ui.Toggle(a.fingers, "允许手指画墨迹").Key("finger-drawing").OnChange(func() { a.editor.SetFingerDrawing(a.fingers.Peek()) })
-	sectionTitle(t, "笔锋形状与颜色")
+	sectionTitle(t, "笔锋形状与端点")
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
 		for _, item := range []struct {
 			label string
 			tip   ink.TipKind
 			key   string
-		}{{"圆头", ink.RoundTip, "tip-round"}, {"斜锋", ink.ChiselTip, "tip-chisel"}, {"马克", ink.MarkerTip, "tip-marker"}} {
+		}{
+			{"圆头", ink.RoundTip, "tip-round"},
+			{"钢笔", ink.FountainTip, "tip-fountain"},
+			{"毛笔", ink.BrushPenTip, "tip-brush"},
+			{"斜锋", ink.ChiselTip, "tip-chisel"},
+			{"铅笔", ink.PencilTip, "tip-pencil"},
+			{"圆珠", ink.BallpointTip, "tip-ballpoint"},
+			{"马克", ink.MarkerTip, "tip-marker"},
+		} {
 			item := item
-			labButton(item.label, item.key, tinadecui.ButtonGhost, func() { a.setTip(item.tip) }).Checked(a.tip.Get() == item.tip)
+			labButton(item.label, item.key, tinadecui.ButtonGhost, func() { a.setTip(item.tip) }).Checked(func() bool { return a.tip.Get() == item.tip })
 		}
+	})
+	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
+		labButton("圆端", "cap-round", tinadecui.ButtonGhost, func() { a.setCapStyle(ink.RoundCap) }).Checked(func() bool { return a.capStyle.Get() == ink.RoundCap })
+		labButton("平端", "cap-flat", tinadecui.ButtonGhost, func() { a.setCapStyle(ink.FlatCap) }).Checked(func() bool { return a.capStyle.Get() == ink.FlatCap })
 	})
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
 		for _, item := range []struct{ name, color string }{{"墨黑", "#182234"}, {"蓝", "#2563EB"}, {"朱红", "#DC2D41"}, {"金黄", "#FFCD28"}} {
@@ -347,20 +369,35 @@ func (a *labApp) brushControls(c *ui.Context, t tinadecui.Tokens) {
 	numberControl(t, "不透明度", "brush-opacity", "%.0f / 255", a.opacity, 0, 255, 1, a.applyBrush)
 	numberControl(t, "最小压感半径比例", "pressure-minimum", "%.2f", a.minimumPressure, 0, 1, .01, a.applyBrush)
 	numberControl(t, "压感 Gamma", "pressure-gamma", "%.2f", a.gamma, .1, 3, .05, a.applyBrush)
+	numberControl(t, "起笔收锋 TaperStart", "taper-start", "%.2f", a.taperStart, 0, 1, .05, a.applyBrush)
+	numberControl(t, "收笔出锋 TaperEnd", "taper-end", "%.2f", a.taperEnd, 0, 1, .05, a.applyBrush)
+	numberControl(t, "速度笔宽调制", "velocity-width", "%+.2f", a.velocityWidth, -.8, .8, .05, a.applyBrush)
 	numberControl(t, "斜锋角度", "nib-angle", "%.0f°", a.nibAngle, -180, 180, 5, a.applyBrush)
 	numberControl(t, "斜锋窄宽比", "nib-aspect", "%.2f", a.nibAspect, .05, 1, .05, a.applyBrush)
 	tinadecui.Divider(c)
 	sectionTitle(t, "倾角与旋转动态（#3797）")
 	numberControl(t, "倾角笔宽增益", "tilt-width-gain", "%.2f×", a.tiltWidthGain, 0, 3, .05, a.applyBrush)
+	numberControl(t, "倾角扁平增益", "tilt-aspect-gain", "%.2f", a.tiltAspectGain, 0, 1, .05, a.applyBrush)
 	ui.Toggle(a.tiltAffectsAngle, "倾角驱动斜锋角度").Key("tilt-angle").OnChange(a.applyBrush)
 	ui.Toggle(a.twistAffectsAngle, "笔身旋转(Twist)驱动角度").Key("twist-angle").OnChange(a.applyBrush)
 	ui.Toggle(a.smoothing, "自然平滑").Key("smoothing").OnChange(a.applyBrush)
 	ui.Toggle(a.constantFallback, "无压感时使用等宽").Key("missing-pressure").OnChange(a.applyBrush)
 	tinadecui.Divider(c)
-	sectionTitle(t, "橡皮与触摸")
+	sectionTitle(t, "橡皮选项（整笔/局部 · Inkeys 风格模式与过滤）")
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
-		labButton("固定橡皮", "eraser-fixed", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.FixedEraser) }).Checked(a.eraserBehavior.Get() == ink.FixedEraser)
-		labButton("速度橡皮", "eraser-speed", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.SpeedEraser) }).Checked(a.eraserBehavior.Get() == ink.SpeedEraser)
+		labButton("整笔擦除", "eraser-whole", tinadecui.ButtonGhost, func() { a.report(a.editor.SetTool(ink.WholeEraserTool)) }).Checked(func() bool { return a.state.Get().Tool == ink.WholeEraserTool })
+		labButton("局部擦除", "eraser-partial", tinadecui.ButtonGhost, func() { a.report(a.editor.SetTool(ink.PartialEraserTool)) }).Checked(func() bool { return a.state.Get().Tool == ink.PartialEraserTool })
+	})
+	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
+		labButton("固定橡皮", "eraser-fixed", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.FixedEraser) }).Checked(func() bool { return a.eraserBehavior.Get() == ink.FixedEraser })
+		labButton("速度橡皮", "eraser-speed", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.SpeedEraser) }).Checked(func() bool { return a.eraserBehavior.Get() == ink.SpeedEraser })
+		labButton("压感橡皮", "eraser-pressure", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.PressureEraser) }).Checked(func() bool { return a.eraserBehavior.Get() == ink.PressureEraser })
+		labButton("手掌橡皮", "eraser-palm", tinadecui.ButtonGhost, func() { a.setEraserBehavior(ink.PalmEraser) }).Checked(func() bool { return a.eraserBehavior.Get() == ink.PalmEraser })
+	})
+	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
+		labButton("擦除全部", "eraser-filter-all", tinadecui.ButtonGhost, func() { a.setEraserFilter(ink.EraseAll) }).Checked(func() bool { return a.eraserFilter.Get() == ink.EraseAll })
+		labButton("仅钢笔", "eraser-filter-pen", tinadecui.ButtonGhost, func() { a.setEraserFilter(ink.ErasePenOnly) }).Checked(func() bool { return a.eraserFilter.Get() == ink.ErasePenOnly })
+		labButton("仅荧光笔", "eraser-filter-hl", tinadecui.ButtonGhost, func() { a.setEraserFilter(ink.EraseHighlighterOnly) }).Checked(func() bool { return a.eraserFilter.Get() == ink.EraseHighlighterOnly })
 	})
 	numberControl(t, "橡皮半径", "eraser-radius", "%.0f DIP", a.eraser, 2, 64, 1, func() { a.setEraserRadius(a.eraser.Peek()) })
 	for _, ctrl := range a.eraserCtrls {
@@ -379,17 +416,24 @@ func (a *labApp) modelControls(c *ui.Context, t tinadecui.Tokens) {
 	for _, ctrl := range a.modelCtrls {
 		numberControl(t, ctrl.label, ctrl.key, ctrl.format, ctrl.value, ctrl.lo, ctrl.hi, ctrl.step, a.applyModel)
 	}
+	ui.Toggle(a.disableNormalProjection, "禁用笔迹法线投影（对照最近点）").Key("disable-normal-proj").OnChange(a.applyModel)
+	ui.Toggle(a.disableLoopMitigation, "禁用回环防收缩（对照纯弹簧）").Key("disable-loop-mit").OnChange(a.applyModel)
 	ui.Toggle(a.disablePrediction, "关闭追赶预测尾部").Key("disable-prediction").OnChange(a.applyModel)
 	ui.Toggle(a.retainRaw, "保留原始输入样本").Key("retain-raw").OnChange(a.applyModel)
 	sectionHint(t, "采样率是模型目标，不会丢弃更高频真实输入。追赶尾部仅在最后真实点内收敛，不做未来外推。")
 }
 
 func (a *labApp) renderControls(c *ui.Context, t tinadecui.Tokens) {
-	sectionTitle(t, "渲染路径对照（#3770）")
+	sectionTitle(t, "渲染实现对照（#3770 前 / 对照 / #3770 后）")
+	sectionHint(t, "默认为「湿/干分离 + 瓦片（#3770 后）」。其余三种模式用于拆解“图层分离”和“瓦片缓存”各自的代价对照，不声称更快。")
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
-		labButton("湿/干分离", "render-separated", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderWetDrySeparated) }).Checked(a.renderMode.Get() == myinkui.RenderWetDrySeparated)
-		labButton("合并重绘", "render-combined", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderCombined) }).Checked(a.renderMode.Get() == myinkui.RenderCombined)
+		labButton("湿/干分离（#3770后·默认）", "render-separated", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderWetDrySeparated) }).Checked(func() bool { return a.renderMode.Get() == myinkui.RenderWetDrySeparated })
+		labButton("单层直绘（#3770前）", "render-direct", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderDirectUntiled) }).Checked(func() bool { return a.renderMode.Get() == myinkui.RenderDirectUntiled })
+		labButton("合并重绘（有瓦片无分离）", "render-combined", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderCombined) }).Checked(func() bool { return a.renderMode.Get() == myinkui.RenderCombined })
+		labButton("分离直绘（有分离无瓦片）", "render-direct-sep", tinadecui.ButtonGhost, func() { a.setRenderMode(myinkui.RenderDirectSeparated) }).Checked(func() bool { return a.renderMode.Get() == myinkui.RenderDirectSeparated })
 	})
+	ui.Toggle(a.forceWetPolyline, "强制折线绘制（绕开掩码溢出对照）").Key("force-wet-polyline").OnChange(a.applyRender)
+	ui.Toggle(a.naiveHighlighterOverlap, "荧光笔朴素叠画对照（禁用单次混合）").Key("naive-highlighter").OnChange(a.applyRender)
 	sectionTitle(t, "瓦片尺寸（#3770 建议对比 256 / 512）")
 	ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)), style.Wrap(true)).Children(func() {
 		for _, size := range []float64{128, 256, 512, 1024} {
@@ -411,11 +455,11 @@ func (a *labApp) renderControls(c *ui.Context, t tinadecui.Tokens) {
 		ms := a.modelStats.Get()
 		hs := a.historyStats.Get()
 		return fmt.Sprintf(
-			"输入样本 / 重绘请求  %d / %d\n湿墨迹点 / Span / 瓦片  %d / %d / %d\n干瓦片构建 / 几何点  %d / %d\nCanvas 创建 / 合并重绘  %d / %d\n干缓存  %.2f MiB / %d 瓦片（超额 %.2f）\n湿缓存  %.2f MiB / %d 瓦片（超额 %.2f）\n模型统计  采样 %d / 步 %d / 末步 %d / 预测 %d\n历史占用  %d 动作 (撤销 %d / 重做 %d) · %.2f MiB",
+			"输入样本 / 重绘请求  %d / %d\n湿墨迹点 / Span / 瓦片  %d / %d / %d\n干瓦片构建 / 几何点  %d / %d\nCanvas / 合并 / 直绘(笔数)  %d / %d / %d(%d)\n干缓存  %.2f MiB / %d 瓦片（超额 %.2f）\n湿缓存  %.2f MiB / %d 瓦片（超额 %.2f）\n模型统计  采样 %d / 步 %d / 末步 %d / 预测 %d\n历史占用  %d 动作 (撤销 %d / 重做 %d) · %.2f MiB",
 			s.PointerSamples, s.RepaintRequests,
 			s.WetInputPoints, s.WetSpanBuilds, s.WetTileBuilds,
 			s.DryTileBuilds, s.DryGeometryPoints,
-			s.CanvasCreations, s.CombinedRedraws,
+			s.CanvasCreations, s.CombinedRedraws, s.DirectRedraws, s.DirectStrokesPainted,
 			float64(s.DryBytes)/(1<<20), s.DryTiles, float64(s.DryOverage)/(1<<20),
 			float64(s.WetBytes)/(1<<20), s.WetTiles, float64(s.WetOverage)/(1<<20),
 			ms.Samples, ms.Steps, ms.LastSteps, ms.PredictionSteps,
@@ -458,13 +502,18 @@ func (a *labApp) benchControls(c *ui.Context, t tinadecui.Tokens) {
 		}
 		out := ""
 		for _, r := range log.Items[:n] {
-			mode := "分离"
-			if r.Mode == myinkui.RenderCombined {
-				mode = "合并"
+			mode := "#3770后·分离瓦片"
+			switch r.Mode {
+			case myinkui.RenderCombined:
+				mode = "合并瓦片"
+			case myinkui.RenderDirectUntiled:
+				mode = "#3770前·单层直绘"
+			case myinkui.RenderDirectSeparated:
+				mode = "分离直绘"
 			}
-			out += fmt.Sprintf("%s [%s·T%.0f·S%d] 干%d笔 · %.2fms\n  重绘%d 湿Span%d 干瓦片%d 合并%d 预测峰%d 干%.1fMiB\n",
+			out += fmt.Sprintf("%s [%s·T%.0f·S%d] 干%d笔 · %.2fms\n  重绘%d 湿Span%d 干瓦片%d 合并%d 直绘%d(%d) 干%.1fMiB\n",
 				r.Label, mode, r.TileDIP, r.SpanSegs, r.DryStrokes, float64(r.ElapsedUS)/1000,
-				r.Repaints, r.WetSpans, r.DryTiles, r.Combined, r.PredSteps, r.DryBytesMiB)
+				r.Repaints, r.WetSpans, r.DryTiles, r.Combined, r.Direct, r.DirectInk, r.DryBytesMiB)
 		}
 		return out
 	}).Key("bench-results").Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextPrimary), style.LineHeight(1.55))

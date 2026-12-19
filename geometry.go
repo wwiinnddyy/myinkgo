@@ -52,12 +52,34 @@ func (g *Geometry) Contours(points []Point, clip Rect, tolerance float64, emit f
 // Range compiles points obtained through read-only indexed access, avoiding
 // copies of immutable strokes or a builder's authoritative prefix.
 func (g *Geometry) Range(count int, at func(int) Point, clip Rect, tolerance float64, emit func([]Vec)) {
+	g.RangeWithCap(count, at, clip, tolerance, RoundCap, emit)
+}
+
+// RangeWithCap compiles contours using the specified endpoint cap style.
+// FlatCap omits end discs on multi-point strokes while keeping smooth interior joins.
+func (g *Geometry) RangeWithCap(count int, at func(int) Point, clip Rect, tolerance float64, capStyle CapStyle, emit func([]Vec)) {
 	if count == 0 || !clip.Valid() || !finite(tolerance) || tolerance <= 0 {
 		return
 	}
 	for i := 0; i < count; i++ {
 		p := at(i)
-		if Rectangle(p.Position, p.Position).Expand(p.Radius).Intersects(clip) && p.Radius > 0 {
+		drawDisc := capStyle != FlatCap || count == 1 || (i > 0 && i < count-1)
+		// Skip redundant full interior discs only on nearly collinear, nearly constant-radius
+		// spans; when radius changes (e.g. TaperStart/TaperEnd or pressure swells), adjoining
+		// tangent quads have different tangent angles and require the interior disc to avoid cracks.
+		if drawDisc && i > 0 && i < count-1 && p.Radius > 0 {
+			prev, next := at(i-1), at(i+1)
+			d0 := p.Position.Sub(prev.Position)
+			d1 := next.Position.Sub(p.Position)
+			l0, l1 := d0.Length(), d1.Length()
+			if l0 > 0 && l1 > 0 && math.Abs(p.Radius-prev.Radius) < 0.05 && math.Abs(next.Radius-p.Radius) < 0.05 {
+				cosTurn := d0.Dot(d1) / (l0 * l1)
+				if cosTurn > 0.996 {
+					drawDisc = false
+				}
+			}
+		}
+		if drawDisc && Rectangle(p.Position, p.Position).Expand(p.Radius).Intersects(clip) && p.Radius > 0 {
 			g.disc(p.Position, p.Radius, clip, tolerance, emit)
 		}
 		if i == 0 {

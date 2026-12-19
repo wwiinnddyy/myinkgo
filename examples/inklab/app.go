@@ -41,25 +41,33 @@ type labApp struct {
 	historyStats *ui.Signal[ink.HistoryStats]
 
 	// Brush & nib & tilt/twist dynamics
-	colorHex                                          *ui.Signal[string]
-	width, opacity, minimumPressure, gamma            *ui.Signal[float64]
-	nibAngle, nibAspect, tiltWidthGain                *ui.Signal[float64]
-	tiltAffectsAngle, twistAffectsAngle               *ui.Signal[bool]
-	smoothing, constantFallback, fingers              *ui.Signal[bool]
-	tip                                               *ui.Signal[ink.TipKind]
-	eraser                                            *ui.Signal[float64]
-	eraserBehavior                                    *ui.Signal[ink.EraserBehavior]
-	eraserCtrls                                    []floatControl[ink.EraserOptions]
+	colorHex                                    *ui.Signal[string]
+	width, opacity, minimumPressure, gamma      *ui.Signal[float64]
+	nibAngle, nibAspect, tiltWidthGain          *ui.Signal[float64]
+	tiltAspectGain, taperStart, taperEnd        *ui.Signal[float64]
+	velocityWidth                               *ui.Signal[float64]
+	tiltAffectsAngle, twistAffectsAngle         *ui.Signal[bool]
+	smoothing, constantFallback, fingers        *ui.Signal[bool]
+	tip                                         *ui.Signal[ink.TipKind]
+	capStyle                                    *ui.Signal[ink.CapStyle]
+	eraser                                      *ui.Signal[float64]
+	eraserBehavior                              *ui.Signal[ink.EraserBehavior]
+	eraserFilter                                *ui.Signal[ink.EraserFilter]
+	eraserCtrls                                 []floatControl[ink.EraserOptions]
 
 	// Model & prediction
 	modelCtrls     []floatControl[ink.ModelOptions]
-	retainRaw         *ui.Signal[bool]
-	disablePrediction *ui.Signal[bool]
+	retainRaw               *ui.Signal[bool]
+	disablePrediction       *ui.Signal[bool]
+	disableNormalProjection *ui.Signal[bool]
+	disableLoopMitigation   *ui.Signal[bool]
 
 	// Render config & controls
-	renderCfg      *ui.Signal[renderConfig]
-	renderMode     *ui.Signal[myinkui.RenderMode]
-	tileDIP        *ui.Signal[float64]
+	renderCfg               *ui.Signal[renderConfig]
+	renderMode              *ui.Signal[myinkui.RenderMode]
+	forceWetPolyline        *ui.Signal[bool]
+	naiveHighlighterOverlap *ui.Signal[bool]
+	tileDIP                 *ui.Signal[float64]
 	dryMiB, wetMiB *ui.Signal[float64]
 	renderCtrls []floatControl[renderConfig]
 
@@ -116,21 +124,31 @@ func newLabApp() (*labApp, error) {
 		nibAngle:            ui.NewSignal(float64(0)),
 		nibAspect:           ui.NewSignal(float64(1)),
 		tiltWidthGain:       ui.NewSignal(float64(0)),
+		tiltAspectGain:      ui.NewSignal(float64(0)),
+		taperStart:          ui.NewSignal(float64(0)),
+		taperEnd:            ui.NewSignal(float64(0)),
+		velocityWidth:       ui.NewSignal(float64(0)),
 		tiltAffectsAngle:    ui.NewSignal(false),
 		twistAffectsAngle:   ui.NewSignal(false),
 		smoothing:           ui.NewSignal(true),
 		constantFallback:    ui.NewSignal(false),
 		fingers:             ui.NewSignal(true),
 		tip:                 ui.NewSignal(ink.RoundTip),
+		capStyle:            ui.NewSignal(ink.RoundCap),
 		eraser:              ui.NewSignal(e.EraserRadius()),
 		eraserBehavior:      ui.NewSignal(ink.FixedEraser),
-		eraserCtrls:      newControls(eraserFields, e.EraserOptions()),
-		modelCtrls:       newControls(modelFields, model),
-		retainRaw:           ui.NewSignal(false),
-		disablePrediction:   ui.NewSignal(false),
-		renderCfg:           ui.NewSignal(rc),
-		renderMode:          ui.NewSignal(rc.Mode),
-		tileDIP:             ui.NewSignal(rc.TileDIP),
+		eraserFilter:        ui.NewSignal(ink.EraseAll),
+		eraserCtrls:         newControls(eraserFields, e.EraserOptions()),
+		modelCtrls:          newControls(modelFields, model),
+		retainRaw:               ui.NewSignal(false),
+		disablePrediction:       ui.NewSignal(false),
+		disableNormalProjection: ui.NewSignal(false),
+		disableLoopMitigation:   ui.NewSignal(false),
+		renderCfg:               ui.NewSignal(rc),
+		renderMode:              ui.NewSignal(rc.Mode),
+		forceWetPolyline:        ui.NewSignal(rc.ForceWetPolyline),
+		naiveHighlighterOverlap: ui.NewSignal(rc.NaiveHighlighterOverlap),
+		tileDIP:                 ui.NewSignal(rc.TileDIP),
 		dryMiB:              ui.NewSignal(float64(rc.DryBytes >> 20)),
 		wetMiB:              ui.NewSignal(float64(rc.WetBytes >> 20)),
 		renderCtrls:      newControls(renderFields, rc),
@@ -164,9 +182,14 @@ func (a *labApp) refresh() {
 	a.minimumPressure.Set(b.MinFraction)
 	a.gamma.Set(b.Gamma)
 	a.tip.Set(b.Tip)
+	a.capStyle.Set(b.CapStyle)
 	a.nibAngle.Set(b.NibAngle)
 	a.nibAspect.Set(effectiveNibAspect(b))
+	a.taperStart.Set(b.TaperStart)
+	a.taperEnd.Set(b.TaperEnd)
+	a.velocityWidth.Set(b.VelocityWidth)
 	a.tiltWidthGain.Set(b.TiltWidthGain)
+	a.tiltAspectGain.Set(b.TiltAspectGain)
 	a.tiltAffectsAngle.Set(b.TiltAffectsAngle)
 	a.twistAffectsAngle.Set(b.TwistAffectsAngle)
 	a.colorHex.Set(fmt.Sprintf("#%02X%02X%02X", b.Color.R, b.Color.G, b.Color.B))
@@ -174,6 +197,7 @@ func (a *labApp) refresh() {
 	a.constantFallback.Set(b.MissingPressure == ink.ConstantPressure)
 	a.eraser.Set(a.editor.EraserRadius())
 	a.eraserBehavior.Set(a.editor.EraserBehavior())
+	a.eraserFilter.Set(a.editor.EraserFilter())
 	a.fingers.Set(a.editor.FingerDrawing())
 	eo := a.editor.EraserOptions()
 	for _, c := range a.eraserCtrls {
@@ -182,6 +206,8 @@ func (a *labApp) refresh() {
 	m := a.editor.ModelOptions()
 	a.retainRaw.Set(m.RetainRaw)
 	a.disablePrediction.Set(m.DisablePrediction)
+	a.disableNormalProjection.Set(m.DisableNormalProjection)
+	a.disableLoopMitigation.Set(m.DisableLoopMitigation)
 	for _, c := range a.modelCtrls {
 		c.value.Set(c.get(m))
 	}
@@ -226,8 +252,11 @@ func (a *labApp) applyBrush() {
 	b := a.editor.Brush()
 	b.Width, b.MinFraction, b.Gamma = a.width.Peek(), a.minimumPressure.Peek(), a.gamma.Peek()
 	b.Color.A = uint8(math.Round(a.opacity.Peek()))
-	b.Tip, b.NibAngle, b.NibAspect = a.tip.Peek(), a.nibAngle.Peek(), a.nibAspect.Peek()
-	b.TiltWidthGain = a.tiltWidthGain.Peek()
+	b.Tip, b.CapStyle = a.tip.Peek(), a.capStyle.Peek()
+	b.NibAngle, b.NibAspect = a.nibAngle.Peek(), a.nibAspect.Peek()
+	b.TaperStart, b.TaperEnd = a.taperStart.Peek(), a.taperEnd.Peek()
+	b.VelocityWidth = a.velocityWidth.Peek()
+	b.TiltWidthGain, b.TiltAspectGain = a.tiltWidthGain.Peek(), a.tiltAspectGain.Peek()
 	b.TiltAffectsAngle = a.tiltAffectsAngle.Peek()
 	b.TwistAffectsAngle = a.twistAffectsAngle.Peek()
 	b.Smoothing = ink.SmoothingOff
@@ -256,6 +285,8 @@ func (a *labApp) applyModel() {
 	}
 	m.RetainRaw = a.retainRaw.Peek()
 	m.DisablePrediction = a.disablePrediction.Peek()
+	m.DisableNormalProjection = a.disableNormalProjection.Peek()
+	m.DisableLoopMitigation = a.disableLoopMitigation.Peek()
 	a.report(a.editor.SetModelOptions(m))
 }
 
@@ -325,26 +356,34 @@ func (a *labApp) useBrushPreset(preset int) {
 	brush := ink.DefaultPen()
 	tool := ink.PenTool
 	switch preset {
-	case 0: // pressure-sensitive round fountain pen
-	case 1: // finely tapered pencil
-		brush.Width, brush.MinFraction, brush.Gamma = 5, .025, 1.7
-		brush.Color = ink.Color{R: 45, G: 52, B: 63, A: 255}
-	case 2: // broad diagonal chisel calligraphy nib
+	case 0: // Classic pressure-sensitive round pen
+	case 1: // Expressive fountain pen: directional ellipse, speed thinning, crisp taper
+		brush.Tip, brush.NibAngle, brush.NibAspect = ink.FountainTip, 35, .36
+		brush.Width, brush.MinFraction, brush.Gamma = 8, .18, .85
+		brush.TaperStart, brush.TaperEnd, brush.VelocityWidth = .3, .45, -.3
+		brush.Color = ink.Color{R: 20, G: 38, B: 82, A: 255}
+	case 2: // Soft calligraphy brush pen: dramatic pressure/taper/tilt swell
+		brush.Tip, brush.Width, brush.MinFraction, brush.Gamma = ink.BrushPenTip, 16, .08, 1.1
+		brush.TaperStart, brush.TaperEnd, brush.VelocityWidth = .6, .8, -.5
+		brush.TiltWidthGain = 1.0
+		brush.Color = ink.Color{R: 18, G: 20, B: 26, A: 245}
+	case 3: // Broad diagonal chisel calligraphy nib with flat end caps
+		brush.Tip, brush.CapStyle = ink.ChiselTip, ink.FlatCap
 		brush.Width, brush.MinFraction, brush.Gamma = 18, .25, .8
-		brush.Tip, brush.NibAngle, brush.NibAspect = ink.ChiselTip, 45, .14
-	case 3: // constant-width round marker
+		brush.NibAngle, brush.NibAspect = 45, .14
+	case 4: // Fine graphite pencil with strong tilt side-shading
+		brush.Tip, brush.Width, brush.MinFraction, brush.Gamma = ink.PencilTip, 5.5, .06, 1.75
+		brush.TiltWidthGain, brush.Color = 1.4, ink.Color{R: 52, G: 58, B: 70, A: 220}
+	case 5: // Steady fine ballpoint pen
+		brush.Tip, brush.Width, brush.MinFraction, brush.Gamma = ink.BallpointTip, 3.5, .75, 1.0
+		brush.Color = ink.Color{R: 28, G: 78, B: 184, A: 255}
+	case 6: // Constant-width flat-cap marker
+		brush.Tip, brush.CapStyle = ink.MarkerTip, ink.FlatCap
 		brush.Width, brush.MinFraction, brush.Gamma = 14, 1, 1
-		brush.Tip, brush.Color = ink.MarkerTip, ink.Color{R: 34, G: 90, B: 178, A: 255}
+		brush.Color = ink.Color{R: 34, G: 90, B: 178, A: 255}
 		brush.Smoothing = ink.SmoothingOff
-	case 4:
+	case 7: // Translucent single-pass highlighter
 		brush, tool = ink.DefaultHighlighter(), ink.HighlighterTool
-	case 5: // tilt + twist calligraphy brush
-		brush.Width, brush.MinFraction, brush.Gamma = 16, .2, .9
-		brush.Tip, brush.NibAngle, brush.NibAspect = ink.ChiselTip, 30, .18
-		brush.TiltWidthGain = 1.2
-		brush.TiltAffectsAngle = true
-		brush.TwistAffectsAngle = true
-		brush.Color = ink.Color{R: 20, G: 24, B: 38, A: 235}
 	default:
 		return
 	}
@@ -360,8 +399,17 @@ func (a *labApp) setTip(tip ink.TipKind) {
 	a.applyBrush()
 }
 
+func (a *labApp) setCapStyle(capStyle ink.CapStyle) {
+	a.capStyle.Set(capStyle)
+	a.applyBrush()
+}
+
 func (a *labApp) setEraserBehavior(mode ink.EraserBehavior) {
 	a.report(a.editor.SetEraserBehavior(mode))
+}
+
+func (a *labApp) setEraserFilter(filter ink.EraserFilter) {
+	a.report(a.editor.SetEraserFilter(filter))
 }
 
 func (a *labApp) setEraserRadius(radius float64) {
@@ -392,6 +440,8 @@ func (a *labApp) applyRender() {
 	a.editor.Cancel()
 	rc := a.renderCfg.Peek()
 	rc.Mode = a.renderMode.Peek()
+	rc.ForceWetPolyline = a.forceWetPolyline.Peek()
+	rc.NaiveHighlighterOverlap = a.naiveHighlighterOverlap.Peek()
 	rc.DryBytes = int64(math.Round(a.dryMiB.Peek())) << 20
 	rc.WetBytes = int64(math.Round(a.wetMiB.Peek())) << 20
 	rc.TileDIP = a.tileDIP.Peek()
@@ -400,8 +450,17 @@ func (a *labApp) applyRender() {
 	}
 	a.stats.Set(myinkui.Stats{})
 	a.renderCfg.Set(rc)
-	a.notice.Set(fmt.Sprintf("渲染配置已应用：Tile %.0f DIP · Gutter %d px · Span %d · 密度上限 %.0f× · 文档与撤销保持不变。",
-		rc.TileDIP, rc.TileGutter, rc.SpanSegments, rc.MaxDensity))
+	modeName := "#3770 后：湿/干分离 + 瓦片（默认）"
+	switch rc.Mode {
+	case myinkui.RenderCombined:
+		modeName = "对照：合并重绘（有瓦片无分离）"
+	case myinkui.RenderDirectUntiled:
+		modeName = "#3770 前：单层直绘（无分离无瓦片）"
+	case myinkui.RenderDirectSeparated:
+		modeName = "对照：分离直绘（有分离无瓦片）"
+	}
+	a.notice.Set(fmt.Sprintf("渲染已切换为 %s · Tile %.0f DIP · Span %d · 文档与撤销保持不变。",
+		modeName, rc.TileDIP, rc.SpanSegments))
 	a.report(nil)
 }
 
@@ -411,7 +470,6 @@ func (a *labApp) setRenderMode(mode myinkui.RenderMode) {
 	}
 	a.renderMode.Set(mode)
 	a.applyRender()
-	a.notice.Set("渲染模式已切换；分离模式保留湿/干两层，合并模式用于整帧重绘对照。")
 }
 
 func (a *labApp) setTileDIP(size float64) {
@@ -451,6 +509,10 @@ func (a *labApp) resetSettings() {
 		a.report(err)
 		return
 	}
+	if err := a.editor.SetEraserFilter(ink.EraseAll); err != nil {
+		a.report(err)
+		return
+	}
 	if err := a.editor.SetEraserOptions(ink.EraserOptions{}); err != nil {
 		a.report(err)
 		return
@@ -470,6 +532,8 @@ func (a *labApp) resetSettings() {
 	a.editor.SetFingerDrawing(true)
 	rc := defaultRenderConfig()
 	a.renderMode.Set(rc.Mode)
+	a.forceWetPolyline.Set(rc.ForceWetPolyline)
+	a.naiveHighlighterOverlap.Set(rc.NaiveHighlighterOverlap)
 	a.tileDIP.Set(rc.TileDIP)
 	a.dryMiB.Set(float64(rc.DryBytes >> 20))
 	a.wetMiB.Set(float64(rc.WetBytes >> 20))
@@ -488,6 +552,7 @@ func (a *labApp) currentConfig() labConfig {
 		Model:          a.editor.ModelOptions(),
 		EraserRadius:   a.editor.EraserRadius(),
 		EraserBehavior: a.editor.EraserBehavior(),
+		EraserFilter:   a.editor.EraserFilter(),
 		Eraser:         a.editor.EraserOptions(),
 		Viewport:       a.editor.ViewportOptions(),
 		Interaction:    a.editor.InteractionOptions(),
@@ -530,6 +595,9 @@ func (a *labApp) applyConfigJSON(raw string) error {
 	if err := a.editor.SetEraserBehavior(cfg.EraserBehavior); err != nil {
 		return err
 	}
+	if err := a.editor.SetEraserFilter(cfg.EraserFilter); err != nil {
+		return err
+	}
 	if err := a.editor.SetEraserOptions(cfg.Eraser); err != nil {
 		return err
 	}
@@ -544,10 +612,12 @@ func (a *labApp) applyConfigJSON(raw string) error {
 	}
 	a.editor.SetFingerDrawing(cfg.FingerDrawing)
 	rc := defaultRenderConfig()
-	if cfg.Render.TileDIP > 0 || cfg.Render.DryBytes > 0 || cfg.Render.WetBytes > 0 || cfg.Render.SpanSegments > 0 {
-		if cfg.Render.Mode <= myinkui.RenderCombined {
+	if cfg.Render.TileDIP > 0 || cfg.Render.DryBytes > 0 || cfg.Render.WetBytes > 0 || cfg.Render.SpanSegments > 0 || cfg.Render.ForceWetPolyline || cfg.Render.NaiveHighlighterOverlap || cfg.Render.Mode != 0 {
+		if cfg.Render.Mode <= myinkui.RenderDirectSeparated {
 			rc.Mode = cfg.Render.Mode
 		}
+		rc.ForceWetPolyline = cfg.Render.ForceWetPolyline
+		rc.NaiveHighlighterOverlap = cfg.Render.NaiveHighlighterOverlap
 		if cfg.Render.DryBytes > 0 {
 			rc.DryBytes = cfg.Render.DryBytes
 		}
@@ -585,6 +655,8 @@ func (a *labApp) applyConfigJSON(raw string) error {
 		}
 	}
 	a.renderMode.Set(rc.Mode)
+	a.forceWetPolyline.Set(rc.ForceWetPolyline)
+	a.naiveHighlighterOverlap.Set(rc.NaiveHighlighterOverlap)
 	a.tileDIP.Set(rc.TileDIP)
 	a.dryMiB.Set(float64(rc.DryBytes >> 20))
 	a.wetMiB.Set(float64(rc.WetBytes >> 20))

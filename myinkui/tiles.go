@@ -71,9 +71,11 @@ type renderer struct {
 	tileDIP              float64
 	tileGutter           int
 	spanSegments         int
-	maxDensity           float64
-	tessTolerance        float64
-	dry                  map[tileKey]*dryTile
+	maxDensity              float64
+	tessTolerance           float64
+	forceWetPolyline        bool
+	naiveHighlighterOverlap bool
+	dry                     map[tileKey]*dryTile
 	dryGeometry          map[uint64]*dryGeometry
 	wet                  map[ink.Cell]*wetTile
 	density              float64
@@ -104,7 +106,7 @@ func newRenderer(editor *ink.Editor, options Options) *renderer {
 		wet = defaultWetBytes
 	}
 	mode := options.RenderMode
-	if mode > RenderCombined {
+	if mode > RenderDirectSeparated {
 		mode = RenderWetDrySeparated
 	}
 	tdip := options.TileDIP
@@ -134,6 +136,7 @@ func newRenderer(editor *ink.Editor, options Options) *renderer {
 	tol = min(2, max(.05, tol))
 	return &renderer{editor: editor, stats: stats, renderMode: mode, dryTarget: dry, wetTarget: wet,
 		tileDIP: tdip, tileGutter: gutter, spanSegments: spans, maxDensity: maxD, tessTolerance: tol,
+		forceWetPolyline: options.ForceWetPolyline, naiveHighlighterOverlap: options.NaiveHighlighterOverlap,
 		dry: make(map[tileKey]*dryTile), dryGeometry: make(map[uint64]*dryGeometry), wet: make(map[ink.Cell]*wetTile), density: 1,
 		predictionCells: make(map[ink.Cell]struct{})}
 }
@@ -495,7 +498,12 @@ func (r *renderer) appendDryStroke(s *ink.Stroke, c ink.Cell, clip ink.Rect) boo
 		count := span.Last - span.First + 1
 		at := func(i int) ink.Point { return s.PointAt(span.First + i) }
 		r.stats.DryGeometryPoints += uint64(count)
-		nonempty = r.appendGeometry(count, at, clip) || nonempty
+		capS := s.Brush().CapStyle
+		if len(g.spans) > 1 {
+			// Use RoundCap on interior span cuts so FlatCap never leaves 64-segment seams.
+			capS = ink.RoundCap
+		}
+		nonempty = r.appendGeometry(count, at, clip, capS) || nonempty
 	}
 	ids := g.cells[c]
 	for _, id := range ids {

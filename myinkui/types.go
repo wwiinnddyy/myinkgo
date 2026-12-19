@@ -4,14 +4,17 @@ package myinkui
 
 import ink "github.com/wwiinnddyy/myinkgo"
 
-// RenderMode chooses separate wet/dry retained elements or one combined
-// redraw surface. Combined mode intentionally redraws all visible dry-tile
-// placements on each wet sample as a comparison with split-layer input work.
+// RenderMode chooses between the default #3770 wet/dry separated tiled layers
+// and pre-#3770 / comparison baselines. None of the baseline modes claim to be
+// faster than RenderWetDrySeparated; they isolate layer separation and tiling
+// for honest performance and visual comparisons.
 type RenderMode uint8
 
 const (
-	RenderWetDrySeparated RenderMode = iota
-	RenderCombined
+	RenderWetDrySeparated RenderMode = iota // #3770 after (default): split wet/dry layers + tiled ui.Canvases + sealed spans.
+	RenderCombined                          // Comparison only: single draw layer with tiled ui.Canvases (no wet/dry layer split).
+	RenderDirectUntiled                     // #3770 before (baseline): single draw layer, no wet/dry split, no tile caches.
+	RenderDirectSeparated                   // Intermediate comparison: split wet/dry layers, no tile caches (direct vector draw).
 )
 
 // SampleInfo reports normalized pointer metadata delivered to the editor.
@@ -37,6 +40,8 @@ type Options struct {
 	MaxDensity                   float64 // Default 4x bucket cap (valid 1..8).
 	TessellationTolerance        float64 // Default 0.2 raster pixels (valid 0.05..2).
 	ScrollZoomSensitivity        float64 // Default 0.002 per wheel unit (valid 0.0005..0.01).
+	ForceWetPolyline             bool    // When true, wet ink renders with constant-width StrokePolyline to avoid path masks.
+	NaiveHighlighterOverlap      bool    // Comparison only: when true, translucent highlighters draw directly so overlaps darken.
 	RenderMode                   RenderMode
 	Stats                        *Stats
 }
@@ -48,7 +53,7 @@ type Stats struct {
 	PointerSamples, RepaintRequests                                              uint64
 	WetInputPoints, DryTileBuilds, WetTileBuilds, WetSpanBuilds, CanvasCreations uint64
 	DryGeometryPoints                                                            uint64
-	CombinedRedraws                                                              uint64
+	CombinedRedraws, DirectRedraws, DirectStrokesPainted                         uint64
 	DryBytes, WetBytes, DryOverage, WetOverage                                   int64
 	DryTiles, WetTiles                                                           int
 }
