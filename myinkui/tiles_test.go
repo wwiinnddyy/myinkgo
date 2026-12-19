@@ -174,6 +174,25 @@ func TestTileEvictionAccountsWholeWetDependencies(t *testing.T) {
 	}
 }
 
+func TestDryTileMaskBytesUsesClippedBounds(t *testing.T) {
+	r := newRenderer(tileTestEditor(t), Options{TileDIP: 512})
+	r.density = 1
+	clip := r.tileRect(ink.Cell{}, 1)
+	small := ink.Rect{Min: ink.Vec{X: 10, Y: 10}, Max: ink.Vec{X: 60, Y: 30}}
+	got := r.clippedMaskBytes(small, clip)
+	if got != 50*20 {
+		t.Fatalf("clippedMaskBytes(small)=%d, want %d", got, 50*20)
+	}
+	huge := ink.Rect{Min: ink.Vec{X: -1000, Y: -1000}, Max: ink.Vec{X: 2000, Y: 2000}}
+	if capped := r.clippedMaskBytes(huge, clip); capped != r.maskBytes(1) {
+		t.Fatalf("clippedMaskBytes(huge)=%d, want cap %d", capped, r.maskBytes(1))
+	}
+	outside := ink.Rect{Min: ink.Vec{X: 900, Y: 900}, Max: ink.Vec{X: 1000, Y: 1000}}
+	if zero := r.clippedMaskBytes(outside, clip); zero != 0 {
+		t.Fatalf("clippedMaskBytes(outside)=%d, want 0", zero)
+	}
+}
+
 func TestWetRegistrationOnlyCountsAppendedPoints(t *testing.T) {
 	e := tileTestEditor(t)
 	b := ink.DefaultPen()

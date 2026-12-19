@@ -137,30 +137,57 @@ func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
 	if t.canvas == nil {
 		t.canvas = r.newCanvas()
 	}
-	masks := int64(0)
+	var maskBytesTotal int64
 	t.canvas.Draw(p, func(cp *ui.Painter) {
 		for i := 0; i < len(strokes); {
 			group := strokes[i].PaintGroup()
 			brush := strokes[i].Brush()
 			r.path.Reset()
 			nonempty := false
+			var groupBounds ink.Rect
+			hasBounds := false
 			for i < len(strokes) && strokes[i].PaintGroup() == group {
 				s := strokes[i]
-				nonempty = r.appendDryStroke(s, key.cell, clip) || nonempty
+				if r.appendDryStroke(s, key.cell, clip) {
+					nonempty = true
+					sb := s.Bounds()
+					if !hasBounds {
+						groupBounds = sb
+						hasBounds = true
+					} else {
+						groupBounds = groupBounds.Union(sb)
+					}
+				}
 				i++
 			}
 			// Every contour of every fragment in this paint group is one nonzero
 			// union fill. Its straight RGBA opacity is applied exactly once.
 			if nonempty {
 				cp.FillPath(&r.path, brushColor(brush, false))
-				masks++
+				maskBytesTotal += r.clippedMaskBytes(groupBounds, clip)
 			}
 		}
 	})
-	t.bytes = r.canvasBytes(r.density) + masks*r.maskBytes(r.density)
+	t.bytes = r.canvasBytes(r.density) + maskBytesTotal
 	t.dirty = false
 	t.builtAt = p.Now()
 	r.stats.DryTileBuilds++
+}
+
+func (r *renderer) clippedMaskBytes(bounds, clip ink.Rect) int64 {
+	x0 := max(bounds.Min.X, clip.Min.X)
+	y0 := max(bounds.Min.Y, clip.Min.Y)
+	x1 := min(bounds.Max.X, clip.Max.X)
+	y1 := min(bounds.Max.Y, clip.Max.Y)
+	if x1 <= x0 || y1 <= y0 {
+		return 0
+	}
+	w := int64(math.Ceil((x1 - x0) * r.density))
+	h := int64(math.Ceil((y1 - y0) * r.density))
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	return min(r.maskBytes(r.density), w*h)
 }
 
 // paintTile shows only the interior. Shared world boundaries are rounded once
