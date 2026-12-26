@@ -193,6 +193,112 @@ func TestDryTileMaskBytesUsesClippedBounds(t *testing.T) {
 	}
 }
 
+func TestDryTileDeltaAppendMatchesFullRebuild(t *testing.T) {
+	e := tileTestEditor(t)
+	pen := ink.DefaultPen()
+	pen.Color = ink.Color{R: 20, G: 40, B: 80, A: 255}
+	base, err := ink.NewStroke(1, 1, pen, []ink.Point{tileTestPoint(20, 40, 6), tileTestPoint(180, 40, 6)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Append(base); err != nil {
+		t.Fatal(err)
+	}
+	var stats Stats
+	now := 0.0
+	r := newRenderer(e, Options{TileDIP: 256, Stats: &stats, Clock: func() float64 { now += 16; return now }})
+	var boxEl ui.Element
+	tt := ui.NewTester(func() {
+		boxEl = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(255, 255, 255))).Draw(r.dryPaint)
+	}, 256, 256)
+	defer tt.Close()
+	_ = tt.Image()
+	tt.Advance(16 * 1e6)
+
+	// Append a multi-segment translucent highlighter stroke on top of tile (0,0).
+	hl := ink.DefaultHighlighter()
+	hl.Color = ink.Color{R: 255, G: 200, B: 40, A: 110}
+	s2, err := ink.NewStroke(2, 2, hl, []ink.Point{tileTestPoint(60, 20, 10), tileTestPoint(80, 40, 10), tileTestPoint(100, 60, 10)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := e.Append(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.update(ink.Update{Dry: true, Change: ch})
+	tile := r.dry[tileKey{ink.Cell{X: 0, Y: 0}, 1}]
+	if tile == nil || !tile.deltaDirty || tile.dirty || len(tile.deltaStrokes) != 1 {
+		t.Fatalf("expected single delta append on tile (0,0): %+v", tile)
+	}
+	boxEl.Repaint()
+	tt.Frame()
+	deltaImg := tt.Image()
+	if tile.deltaCanvas == nil || tile.deltaBytes <= 0 {
+		t.Fatalf("expected active deltaCanvas with accounted bytes: %+v", tile)
+	}
+
+	// Compare pixel-for-pixel against a fresh full rebuild renderer.
+	ref := newRenderer(e, Options{TileDIP: 256})
+	ttRef := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(255, 255, 255))).Draw(ref.dryPaint)
+	}, 256, 256)
+	defer ttRef.Close()
+	refImg := ttRef.Image()
+	for y := range 256 {
+		for x := range 256 {
+			a, b := deltaImg.RGBAAt(x, y), refImg.RGBAAt(x, y)
+			dr, dg, db, da := int(a.R)-int(b.R), int(a.G)-int(b.G), int(a.B)-int(b.B), int(a.A)-int(b.A)
+			if dr < -1 || dr > 1 || dg < -1 || dg > 1 || db < -1 || db > 1 || da < -1 || da > 1 {
+				t.Fatalf("delta pixel mismatch at (%d,%d): delta=%v ref=%v", x, y, a, b)
+			}
+		}
+	}
+
+	// Same PaintGroup append must fall back to full rebuild.
+	s3, err := ink.NewStroke(3, 2, hl, []ink.Point{tileTestPoint(80, 20, 10), tileTestPoint(80, 70, 10)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch3, err := e.Append(s3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.update(ink.Update{Dry: true, Change: ch3})
+	if !tile.dirty || tile.deltaCanvas != nil || len(tile.deltaStrokes) != 0 {
+		t.Fatalf("same-PaintGroup append did not invalidate delta: %+v", tile)
+	}
+	tt.Advance(16 * 1e6)
+	boxEl.Repaint()
+	tt.Frame()
+	if tile.deltaCanvas != nil || !tile.baseKnown {
+		t.Fatalf("expected compacted base after full rebuild: %+v", tile)
+	}
+
+	// Exceeding maxDryDeltaStrokes must compact into base.
+	for i := 0; i <= maxDryDeltaStrokes; i++ {
+		id := ink.StrokeID(10 + i)
+		s, err := ink.NewStroke(id, ink.PaintGroupID(id), pen, []ink.Point{tileTestPoint(10+float64(i)*2, 120, 2), tileTestPoint(14+float64(i)*2, 140, 2)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := e.Append(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.update(ink.Update{Dry: true, Change: ch})
+	}
+	if !tile.dirty || tile.deltaCanvas != nil {
+		t.Fatalf("expected compaction after maxDryDeltaStrokes appends: %+v", tile)
+	}
+	tt.Advance(16 * 1e6)
+	boxEl.Repaint()
+	tt.Frame()
+	if tile.deltaCanvas != nil || tile.deltaBytes != 0 || !tile.baseKnown {
+		t.Fatalf("expected clean compacted base after overflow: %+v", tile)
+	}
+}
+
 func TestWetRegistrationOnlyCountsAppendedPoints(t *testing.T) {
 	e := tileTestEditor(t)
 	b := ink.DefaultPen()

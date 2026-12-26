@@ -12,6 +12,7 @@ const (
 	tileDIP               = 256.0
 	tileGutter            = 2
 	spanSegments          = 64
+	maxDryDeltaStrokes    = 32
 	defaultDryBytes int64 = 64 << 20
 	defaultWetBytes int64 = 16 << 20
 )
@@ -30,13 +31,35 @@ type dryGeometry struct {
 }
 
 type dryTile struct {
-	canvas     *ui.Canvas
-	dirty      bool
-	generation uint64
-	builtAt    time.Time
-	used       uint64
-	visible    bool
-	bytes      int64
+	canvas       *ui.Canvas
+	deltaCanvas  *ui.Canvas
+	deltaStrokes []*ink.Stroke
+	deltaDirty   bool
+	deltaBuiltAt time.Time
+	deltaBytes   int64
+	baseKnown    bool
+	lastGroup    ink.PaintGroupID
+	dirty        bool
+	generation   uint64
+	builtAt      time.Time
+	used         uint64
+	visible      bool
+	bytes        int64
+}
+
+func (t *dryTile) invalidateFull() {
+	t.dirty = true
+	t.generation++
+	t.clearDelta()
+	t.baseKnown = false
+}
+
+func (t *dryTile) clearDelta() {
+	t.deltaCanvas = nil
+	t.deltaStrokes = nil
+	t.deltaDirty = false
+	t.deltaBuiltAt = time.Time{}
+	t.deltaBytes = 0
 }
 
 type wetSpan struct {
@@ -229,26 +252,67 @@ func (r *renderer) update(u ink.Update) {
 		delete(r.dryGeometry, s.Revision())
 	}
 	if u.Dry {
-		for _, list := range [][]*ink.Stroke{u.Change.Before, u.Change.After} {
-			for _, s := range list {
-				for i := range s.PointCount() {
-					a, b := s.PointAt(max(0, i-1)), s.PointAt(i)
-					aa, bb := a, b
-					aa.Radius += float64(r.tileGutter) / r.density
-					bb.Radius += float64(r.tileGutter) / r.density
-					ok := ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
-						key := tileKey{c, r.density}
-						if t := r.dry[key]; t != nil && segmentTouches(a, b, r.tileRect(c, r.density)) {
-							t.dirty = true
-							t.generation++
+		tailAppend := !u.Reset && !u.Change.Preview && len(u.Change.Before) == 0 && len(u.Change.After) == 1 && u.Change.After[0] != nil && u.Change.After[0] == r.editor.Document().LastStroke()
+		if tailAppend {
+			s := u.Change.After[0]
+			mark := func(key tileKey, t *dryTile) {
+				if t.canvas != nil && t.baseKnown && !t.dirty && s.PaintGroup() != t.lastGroup && len(t.deltaStrokes) < maxDryDeltaStrokes {
+					t.deltaStrokes = append(t.deltaStrokes, s)
+					t.deltaDirty = true
+					t.lastGroup = s.PaintGroup()
+					t.generation++
+					return
+				}
+				t.invalidateFull()
+			}
+			visited := map[tileKey]struct{}{}
+			for i := range s.PointCount() {
+				a, b := s.PointAt(max(0, i-1)), s.PointAt(i)
+				aa, bb := a, b
+				aa.Radius += float64(r.tileGutter) / r.density
+				bb.Radius += float64(r.tileGutter) / r.density
+				ok := ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
+					key := tileKey{c, r.density}
+					if _, dup := visited[key]; dup {
+						return
+					}
+					if t := r.dry[key]; t != nil && segmentTouches(a, b, r.tileRect(c, r.density)) {
+						visited[key] = struct{}{}
+						mark(key, t)
+					}
+				})
+				if !ok {
+					for key, t := range r.dry {
+						if _, dup := visited[key]; dup {
+							continue
 						}
-					})
-					if !ok {
-						// Exceptional giant radii/coordinates do not allocate a giant grid.
-						for key, t := range r.dry {
-							if segmentTouches(a, b, r.tileRect(key.cell, key.density)) {
-								t.dirty = true
-								t.generation++
+						if segmentTouches(a, b, r.tileRect(key.cell, key.density)) {
+							visited[key] = struct{}{}
+							mark(key, t)
+						}
+					}
+				}
+			}
+		} else {
+			for _, list := range [][]*ink.Stroke{u.Change.Before, u.Change.After} {
+				for _, s := range list {
+					for i := range s.PointCount() {
+						a, b := s.PointAt(max(0, i-1)), s.PointAt(i)
+						aa, bb := a, b
+						aa.Radius += float64(r.tileGutter) / r.density
+						bb.Radius += float64(r.tileGutter) / r.density
+						ok := ink.VisitSegmentCells(aa, bb, r.tileDIP, func(c ink.Cell) {
+							key := tileKey{c, r.density}
+							if t := r.dry[key]; t != nil && segmentTouches(a, b, r.tileRect(c, r.density)) {
+								t.invalidateFull()
+							}
+						})
+						if !ok {
+							// Exceptional giant radii/coordinates do not allocate a giant grid.
+							for key, t := range r.dry {
+								if segmentTouches(a, b, r.tileRect(key.cell, key.density)) {
+									t.invalidateFull()
+								}
 							}
 						}
 					}
@@ -531,8 +595,8 @@ func (r *renderer) account() {
 		dry += g.bytes
 	}
 	for _, t := range r.dry {
-		dry += t.bytes
-		if t.canvas != nil {
+		dry += t.bytes + t.deltaBytes
+		if t.canvas != nil || t.deltaCanvas != nil {
 			nd++
 		}
 	}

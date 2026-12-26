@@ -156,3 +156,39 @@ func TestSparseDiagonalCells(t *testing.T) {
 		t.Fatal("negative coordinates truncated")
 	}
 }
+
+func TestGeometryInteriorDiscFastPath(t *testing.T) {
+	var g Geometry
+	clip := Rectangle(Vec{-100, -100}, Vec{100, 100})
+	// Check both small discs and large fine-tolerance discs (>64 vertices, hitting Sincos resync).
+	for _, tc := range []struct {
+		r, tol float64
+	}{
+		{3, 0.2},
+		{20, 0.05},
+		{50, 0.001},
+	} {
+		polys := 0
+		g.Contours([]Point{testPoint(5, -7, tc.r, 0)}, clip, tc.tol, func(poly []Vec) {
+			polys++
+			if len(poly) < 4 {
+				t.Fatalf("r=%g tol=%g: too few vertices %d", tc.r, tc.tol, len(poly))
+			}
+			area := 0.0
+			for i, a := range poly {
+				b := poly[(i+1)%len(poly)]
+				area += a.X*b.Y - a.Y*b.X
+				dist := a.Sub(Vec{5, -7}).Length()
+				if math.Abs(dist-tc.r) > 1e-9 {
+					t.Fatalf("r=%g tol=%g: vertex %d drift %.3e", tc.r, tc.tol, i, dist-tc.r)
+				}
+			}
+			if area <= 0 {
+				t.Fatalf("r=%g tol=%g: non-positive winding area %g", tc.r, tc.tol, area)
+			}
+		})
+		if polys != 1 {
+			t.Fatalf("r=%g tol=%g: got %d polygons, want 1", tc.r, tc.tol, polys)
+		}
+	}
+}

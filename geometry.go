@@ -106,9 +106,36 @@ func (g *Geometry) RangeWithCap(count int, at func(int) Point, clip Rect, tolera
 	}
 }
 func (g *Geometry) disc(c Vec, r float64, clip Rect, tol float64, emit func([]Vec)) {
+	const tau = 2 * math.Pi
+	step := 2 * math.Acos(clamp(1-tol/r, -1, 1))
+	if step < 1e-8 {
+		step = math.Sqrt(8 * tol / r)
+	}
+	step = clamp(step, 1e-12, math.Pi/2)
+	// Fast path: discs wholly inside clip are already convex and CCW-ordered,
+	// avoiding clip-intersection trig, sorting, and convex-hull reconstruction.
+	if c.X-r >= clip.Min.X && c.X+r <= clip.Max.X && c.Y-r >= clip.Min.Y && c.Y+r <= clip.Max.Y {
+		n := max(3, int(math.Ceil(tau/step)))
+		dtheta := tau / float64(n)
+		ds, dc := math.Sincos(dtheta)
+		g.vertices = g.vertices[:0]
+		if cap(g.vertices) < n {
+			g.vertices = make([]Vec, 0, n)
+		}
+		sy, cx := 0.0, 1.0
+		for k := 0; k < n; k++ {
+			if k > 0 && k&63 == 0 {
+				sy, cx = math.Sincos(float64(k) * dtheta)
+			} else if k > 0 {
+				cx, sy = cx*dc-sy*ds, sy*dc+cx*ds
+			}
+			g.vertices = append(g.vertices, Vec{X: c.X + cx*r, Y: c.Y + sy*r})
+		}
+		emit(g.vertices)
+		return
+	}
 	// Split only at clip intersections. Subdivide visible arcs, not an enormous
 	// offscreen circle; the resulting convex hull includes enclosed clip corners.
-	const tau = 2 * math.Pi
 	g.angles = append(g.angles[:0], 0, tau)
 	for _, x := range [2]float64{clip.Min.X, clip.Max.X} {
 		q := (x - c.X) / r
@@ -130,20 +157,26 @@ func (g *Geometry) disc(c Vec, r float64, clip Rect, tol float64, emit func([]Ve
 	}
 	slices.Sort(g.angles)
 	g.vertices = g.vertices[:0]
-	step := 2 * math.Acos(clamp(1-tol/r, -1, 1))
-	if step < 1e-8 {
-		step = math.Sqrt(8 * tol / r)
+	at := func(a float64) Vec {
+		sy, cx := math.Sincos(a)
+		return Vec{X: c.X + cx*r, Y: c.Y + sy*r}
 	}
-	step = clamp(step, 1e-12, math.Pi/2)
-	at := func(a float64) Vec { return c.Add(Vec{math.Cos(a) * r, math.Sin(a) * r}) }
 	for i := 1; i < len(g.angles); i++ {
 		a, b := g.angles[i-1], g.angles[i]
 		if b-a < 1e-14 || !clip.Expand(tol*1e-6).Contains(at((a+b)/2)) {
 			continue
 		}
 		n := max(1, int(math.Ceil((b-a)/step)))
+		dtheta := (b - a) / float64(n)
+		ds, dc := math.Sincos(dtheta)
+		sy, cx := math.Sincos(a)
 		for k := 0; k <= n; k++ {
-			g.vertices = append(g.vertices, at(lerp(a, b, float64(k)/float64(n))))
+			if k > 0 && k&63 == 0 {
+				sy, cx = math.Sincos(lerp(a, b, float64(k)/float64(n)))
+			} else if k > 0 {
+				cx, sy = cx*dc-sy*ds, sy*dc+cx*ds
+			}
+			g.vertices = append(g.vertices, Vec{X: c.X + cx*r, Y: c.Y + sy*r})
 		}
 	}
 	for _, v := range [4]Vec{clip.Min, {clip.Max.X, clip.Min.Y}, clip.Max, {clip.Min.X, clip.Max.Y}} {

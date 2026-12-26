@@ -127,10 +127,13 @@ func (r *renderer) directPaint(p *ui.Painter, box ui.Rect) {
 func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
 	clip := r.tileRect(key.cell, key.density)
 	strokes := r.editor.ViewQuery(clip)
+	t.clearDelta()
 	if len(strokes) == 0 {
 		t.canvas = nil
 		t.bytes = 0
 		t.dirty = false
+		t.baseKnown = false
+		t.lastGroup = 0
 		r.stats.DryTileBuilds++
 		return
 	}
@@ -139,39 +142,66 @@ func (r *renderer) drawDry(p *ui.Painter, key tileKey, t *dryTile) {
 	}
 	var maskBytesTotal int64
 	t.canvas.Draw(p, func(cp *ui.Painter) {
-		for i := 0; i < len(strokes); {
-			group := strokes[i].PaintGroup()
-			brush := strokes[i].Brush()
-			r.path.Reset()
-			nonempty := false
-			var groupBounds ink.Rect
-			hasBounds := false
-			for i < len(strokes) && strokes[i].PaintGroup() == group {
-				s := strokes[i]
-				if r.appendDryStroke(s, key.cell, clip) {
-					nonempty = true
-					sb := s.Bounds()
-					if !hasBounds {
-						groupBounds = sb
-						hasBounds = true
-					} else {
-						groupBounds = groupBounds.Union(sb)
-					}
-				}
-				i++
-			}
-			// Every contour of every fragment in this paint group is one nonzero
-			// union fill. Its straight RGBA opacity is applied exactly once.
-			if nonempty {
-				cp.FillPath(&r.path, brushColor(brush, false))
-				maskBytesTotal += r.clippedMaskBytes(groupBounds, clip)
-			}
-		}
+		maskBytesTotal = r.paintDryStrokeList(cp, key.cell, clip, strokes)
 	})
 	t.bytes = r.canvasBytes(r.density) + maskBytesTotal
+	t.lastGroup = strokes[len(strokes)-1].PaintGroup()
+	t.baseKnown = true
 	t.dirty = false
 	t.builtAt = p.Now()
 	r.stats.DryTileBuilds++
+}
+
+func (r *renderer) drawDryDelta(p *ui.Painter, key tileKey, t *dryTile) {
+	if len(t.deltaStrokes) == 0 {
+		t.clearDelta()
+		return
+	}
+	clip := r.tileRect(key.cell, key.density)
+	if t.deltaCanvas == nil {
+		t.deltaCanvas = r.newCanvas()
+	}
+	var maskBytesTotal int64
+	t.deltaCanvas.Draw(p, func(cp *ui.Painter) {
+		maskBytesTotal = r.paintDryStrokeList(cp, key.cell, clip, t.deltaStrokes)
+	})
+	t.deltaBytes = r.canvasBytes(r.density) + maskBytesTotal
+	t.deltaDirty = false
+	t.deltaBuiltAt = p.Now()
+	r.stats.DryTileBuilds++
+}
+
+func (r *renderer) paintDryStrokeList(cp *ui.Painter, cell ink.Cell, clip ink.Rect, strokes []*ink.Stroke) int64 {
+	var maskBytesTotal int64
+	for i := 0; i < len(strokes); {
+		group := strokes[i].PaintGroup()
+		brush := strokes[i].Brush()
+		r.path.Reset()
+		nonempty := false
+		var groupBounds ink.Rect
+		hasBounds := false
+		for i < len(strokes) && strokes[i].PaintGroup() == group {
+			s := strokes[i]
+			if r.appendDryStroke(s, cell, clip) {
+				nonempty = true
+				sb := s.Bounds()
+				if !hasBounds {
+					groupBounds = sb
+					hasBounds = true
+				} else {
+					groupBounds = groupBounds.Union(sb)
+				}
+			}
+			i++
+		}
+		// Every contour of every fragment in this paint group is one nonzero
+		// union fill. Its straight RGBA opacity is applied exactly once.
+		if nonempty {
+			cp.FillPath(&r.path, brushColor(brush, false))
+			maskBytesTotal += r.clippedMaskBytes(groupBounds, clip)
+		}
+	}
+	return maskBytesTotal
 }
 
 func (r *renderer) clippedMaskBytes(bounds, clip ink.Rect) int64 {
@@ -242,9 +272,14 @@ func (r *renderer) dryPaint(p *ui.Painter, box ui.Rect) {
 				// scenes accepted in previous frames remain retained and untouched.
 				if t.dirty || t.canvas != nil && t.builtAt.Equal(p.Now()) {
 					r.drawDry(p, key, t)
+				} else if t.deltaDirty || t.deltaCanvas != nil && t.deltaBuiltAt.Equal(p.Now()) {
+					r.drawDryDelta(p, key, t)
 				}
 				if t.visible {
 					r.paintTile(p, box, c, t.canvas, 255)
+					if t.deltaCanvas != nil {
+						r.paintTile(p, box, c, t.deltaCanvas, 255)
+					}
 				}
 			}
 		}

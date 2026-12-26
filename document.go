@@ -87,6 +87,12 @@ func (d *Document) reserve(s *Stroke) {
 }
 func (d *Document) Snapshot() Snapshot                 { return Snapshot{slices.Clone(d.strokes)} }
 func (d *Document) Len() int                           { return len(d.strokes) }
+func (d *Document) LastStroke() *Stroke {
+	if len(d.strokes) == 0 {
+		return nil
+	}
+	return d.strokes[len(d.strokes)-1]
+}
 func (d *Document) Stroke(id StrokeID) (*Stroke, bool) { s, ok := d.byID[id]; return s, ok }
 func (d *Document) Strokes() iter.Seq[*Stroke]         { return slices.Values(d.strokes) }
 func (d *Document) Query(r Rect) []*Stroke             { return d.index.query(r, d.strokes, d.order) }
